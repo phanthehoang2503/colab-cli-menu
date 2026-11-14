@@ -1,0 +1,19 @@
+[package]
+name = "colab-menu"
+version = "0.1.0"
+edition = "2021"
+description = "Interactive TUI wrapper for Google Colab CLI"
+license = "MIT"
+repository = "https://github.com/phanthehoang2503/colab-cli-menu"
+readme = "README.md"
+keywords = ["colab", "google-colab", "cli", "tui"]
+categories = ["command-line-utilities"]
+
+[dependencies]
+crossterm = "0.28"
+ctrlc = "3.4"
+rustyline = "14"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+zip = { version = "2", default-features = false, features = ["deflate"] }
