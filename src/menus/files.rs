@@ -112,7 +112,7 @@ impl<'a> FilesMenu<'a> {
             .upload_file_smart(Some(&self.session), local_path, &rdest, ui)
         {
             Ok(()) => (StatusBanner::ok(format!("Upload complete: {rdest}")), true),
-            Err(_) => (StatusBanner::err("Upload failed"), false),
+            Err(e) => (StatusBanner::err(format!("Upload failed: {e}")), false),
         }
     }
 
@@ -149,7 +149,8 @@ impl<'a> FilesMenu<'a> {
             .download(&self.session, remote_file, Path::new(&ldest))
         {
             Ok(0) => StatusBanner::ok(format!("Download complete: {ldest}")),
-            _ => StatusBanner::err("Download failed"),
+            Ok(code) => StatusBanner::err(format!("Download failed (exit code {code})")),
+            Err(e) => StatusBanner::err(format!("Download failed: {e}")),
         }
     }
 
@@ -191,7 +192,14 @@ impl<'a> FilesMenu<'a> {
         match ui.confirm(&format!("Confirm deleting '{remote_file}'?"), false) {
             Some(true) => match self.gateway.rm(&self.session, remote_file) {
                 Ok(0) => (StatusBanner::ok(format!("Deleted: {remote_file}")), true),
-                _ => (StatusBanner::err("Failed to delete file"), false),
+                Ok(code) => (
+                    StatusBanner::err(format!("Failed to delete file (exit code {code})")),
+                    false,
+                ),
+                Err(e) => (
+                    StatusBanner::err(format!("Failed to delete file: {e}")),
+                    false,
+                ),
             },
             _ => (StatusBanner::warn("Deletion cancelled"), false),
         }
@@ -239,6 +247,7 @@ impl<'a> FilesMenu<'a> {
 impl MenuScreen for FilesMenu<'_> {
     fn run(&mut self, ui: &mut dyn TerminalUi) -> AppResult<MenuNav> {
         let mut last_status: Option<StatusBanner> = None;
+        let mut last_selected: Option<usize> = None;
         let mut cwd = "/content".to_string();
         let mut cached_entries: Option<Vec<RemoteEntry>> = None;
         let mut load_error: Option<String> = None;
@@ -315,70 +324,81 @@ impl MenuScreen for FilesMenu<'_> {
                 .breadcrumb(format!("Main › Workspace › Files: {cwd}"))
                 .status_pill(format!("{} items", entries.len()))
                 .banner(last_status.take())
+                .initial_selection(last_selected)
                 .items(items);
 
             match ui.select_menu(&spec) {
-                MenuSelection::Selected(idx) => match actions.get(idx).and_then(|a| a.as_ref()) {
-                    Some(FilesAction::ParentDir) => {
-                        let parent = Self::parent_remote_path(&cwd);
-                        if parent != cwd {
-                            cwd = parent;
-                            cached_entries = None;
-                            load_error = None;
-                            last_status = None;
-                        }
-                    }
-                    Some(FilesAction::OpenDir(name)) => {
-                        cwd = Self::join_remote_path(&cwd, name);
-                        cached_entries = None;
-                        load_error = None;
-                        last_status = None;
-                    }
-                    Some(FilesAction::OpenFile(entry)) => {
-                        let (banner, mutated) = self.handle_file_action(ui, &cwd, entry);
-                        if mutated {
-                            cached_entries = None;
-                            load_error = None;
-                        }
-                        last_status = Some(banner);
-                    }
-                    Some(FilesAction::Upload) => {
-                        let (banner, mutated) = self.handle_upload_into(ui, &cwd);
-                        if mutated {
-                            cached_entries = None;
-                            load_error = None;
-                        }
-                        last_status = Some(banner);
-                    }
-                    Some(FilesAction::GoToPath) => {
-                        ui.println("");
-                        match prompt_input(ui, "Go to path [q: cancel]: ", false, true) {
-                            PromptValue::Value(v) if !v.is_empty() => {
-                                cwd = Self::normalize_remote_target(&cwd, &v);
+                MenuSelection::Selected(idx) => {
+                    last_selected = Some(idx);
+                    match actions.get(idx).and_then(|a| a.as_ref()) {
+                        Some(FilesAction::ParentDir) => {
+                            let parent = Self::parent_remote_path(&cwd);
+                            if parent != cwd {
+                                cwd = parent;
+                                last_selected = None;
                                 cached_entries = None;
                                 load_error = None;
                                 last_status = None;
                             }
-                            _ => {
-                                last_status = Some(StatusBanner::warn("Cancelled"));
+                        }
+                        Some(FilesAction::OpenDir(name)) => {
+                            cwd = Self::join_remote_path(&cwd, name);
+                            last_selected = None;
+                            cached_entries = None;
+                            load_error = None;
+                            last_status = None;
+                        }
+                        Some(FilesAction::OpenFile(entry)) => {
+                            let (banner, mutated) = self.handle_file_action(ui, &cwd, entry);
+                            if mutated {
+                                cached_entries = None;
+                                load_error = None;
+                            }
+                            last_status = Some(banner);
+                        }
+                        Some(FilesAction::Upload) => {
+                            let (banner, mutated) = self.handle_upload_into(ui, &cwd);
+                            if mutated {
+                                cached_entries = None;
+                                load_error = None;
+                            }
+                            last_status = Some(banner);
+                        }
+                        Some(FilesAction::GoToPath) => {
+                            ui.println("");
+                            match prompt_input(ui, "Go to path [q: cancel]: ", false, true) {
+                                PromptValue::Value(v) if !v.is_empty() => {
+                                    let next_cwd = Self::normalize_remote_target(&cwd, &v);
+                                    if next_cwd != cwd {
+                                        last_selected = None;
+                                    }
+                                    cwd = next_cwd;
+                                    cached_entries = None;
+                                    load_error = None;
+                                    last_status = None;
+                                }
+                                _ => {
+                                    last_status = Some(StatusBanner::warn("Cancelled"));
+                                }
                             }
                         }
+                        Some(FilesAction::Refresh) => {
+                            cached_entries = None;
+                            load_error = None;
+                            last_status = None;
+                        }
+                        Some(FilesAction::MainMenu) => return Ok(MenuNav::MainMenu),
+                        Some(FilesAction::Back) => return Ok(MenuNav::Back),
+                        None => {}
                     }
-                    Some(FilesAction::Refresh) => {
-                        cached_entries = None;
-                        load_error = None;
-                        last_status = None;
-                    }
-                    Some(FilesAction::MainMenu) => return Ok(MenuNav::MainMenu),
-                    Some(FilesAction::Back) => return Ok(MenuNav::Back),
-                    None => {}
-                },
+                }
                 MenuSelection::Shortcut('\x08') => {
                     let parent = Self::parent_remote_path(&cwd);
                     if parent == cwd {
                         last_status = Some(StatusBanner::warn("Already at root directory /"));
                     } else {
                         cwd = parent;
+                        last_selected = None;
                         cached_entries = None;
                         load_error = None;
                         last_status = None;
@@ -396,7 +416,11 @@ impl MenuScreen for FilesMenu<'_> {
                     ui.println("");
                     match prompt_input(ui, "Go to path [q: cancel]: ", false, true) {
                         PromptValue::Value(v) if !v.is_empty() => {
-                            cwd = Self::normalize_remote_target(&cwd, &v);
+                            let next_cwd = Self::normalize_remote_target(&cwd, &v);
+                            if next_cwd != cwd {
+                                last_selected = None;
+                            }
+                            cwd = next_cwd;
                             cached_entries = None;
                             load_error = None;
                             last_status = None;
@@ -421,5 +445,298 @@ impl MenuScreen for FilesMenu<'_> {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::collections::VecDeque;
+    use std::path::Path;
+
+    use super::FilesMenu;
+    use crate::domain::{
+        AppError, AppResult, CommandOutput, MenuNav, MenuSelection, MenuSpec, NewSessionConfig,
+        ReadOutcome, RemoteEntry, SessionInfo, StatusBanner, StatusLevel, TokenInfo,
+    };
+    use crate::ports::{
+        ColabGateway, CommandRunner, MenuScreen, RemoteFileBrowser, TerminalUi, TransferService,
+    };
+
+    struct MockGateway {
+        download_res: AppResult<i32>,
+        rm_res: AppResult<i32>,
+    }
+
+    impl Default for MockGateway {
+        fn default() -> Self {
+            Self {
+                download_res: Ok(0),
+                rm_res: Ok(0),
+            }
+        }
+    }
+
+    impl ColabGateway for MockGateway {
+        fn colab_bin(&self) -> &str {
+            "colab"
+        }
+        fn get_active_sessions(&self) -> AppResult<Vec<SessionInfo>> {
+            Ok(Vec::new())
+        }
+        fn fetch_token_info(&self) -> AppResult<TokenInfo> {
+            Ok(TokenInfo::default())
+        }
+        fn delete_saved_token(&self) -> AppResult<()> {
+            Ok(())
+        }
+        fn list_sessions_interactive(&self) -> AppResult<i32> {
+            Ok(0)
+        }
+        fn new_session(&self, _c: &NewSessionConfig) -> AppResult<i32> {
+            Ok(0)
+        }
+        fn stop_session(&self, _s: &str) -> AppResult<i32> {
+            Ok(0)
+        }
+        fn restart_kernel(&self, _s: &str) -> AppResult<i32> {
+            Ok(0)
+        }
+        fn status(&self, _s: &str) -> AppResult<CommandOutput> {
+            Ok(CommandOutput {
+                status_code: 0,
+                stdout: String::new(),
+                stderr: String::new(),
+            })
+        }
+        fn url(&self, _s: &str) -> AppResult<CommandOutput> {
+            Ok(CommandOutput {
+                status_code: 0,
+                stdout: String::new(),
+                stderr: String::new(),
+            })
+        }
+        fn exec(&self, _s: Option<&str>, _c: &str, _t: Option<u64>) -> AppResult<i32> {
+            Ok(0)
+        }
+        fn ls(&self, _s: &str, _r: &str) -> AppResult<CommandOutput> {
+            Ok(CommandOutput {
+                status_code: 0,
+                stdout: String::new(),
+                stderr: String::new(),
+            })
+        }
+        fn upload(&self, _s: Option<&str>, _l: &Path, _r: &str, _q: bool) -> AppResult<i32> {
+            Ok(0)
+        }
+        fn download(&self, _s: &str, _r: &str, _l: &Path) -> AppResult<i32> {
+            self.download_res.clone()
+        }
+        fn rm(&self, _s: &str, _r: &str) -> AppResult<i32> {
+            self.rm_res.clone()
+        }
+        fn drivemount(&self, _s: &str, _m: &str) -> AppResult<i32> {
+            Ok(0)
+        }
+        fn ssh(&self, _s: &str) -> AppResult<i32> {
+            Ok(0)
+        }
+        fn repl(&self, _s: &str) -> AppResult<i32> {
+            Ok(0)
+        }
+        fn usage(&self) -> AppResult<CommandOutput> {
+            Ok(CommandOutput {
+                status_code: 0,
+                stdout: String::new(),
+                stderr: String::new(),
+            })
+        }
+    }
+
+    struct MockServices {
+        upload_res: AppResult<()>,
+    }
+
+    impl Default for MockServices {
+        fn default() -> Self {
+            Self { upload_res: Ok(()) }
+        }
+    }
+
+    impl TransferService for MockServices {
+        fn upload_file_smart(
+            &self,
+            _s: Option<&str>,
+            _l: &Path,
+            _r: &str,
+            _ui: &mut dyn TerminalUi,
+        ) -> AppResult<()> {
+            self.upload_res.clone()
+        }
+        fn pack_and_upload_zip(
+            &self,
+            _s: &str,
+            _l: &Path,
+            _r: &str,
+            _ui: &mut dyn TerminalUi,
+        ) -> AppResult<()> {
+            Ok(())
+        }
+    }
+    impl RemoteFileBrowser for MockServices {
+        fn list_entries(&self, _s: &str, remote_dir: &str) -> AppResult<Vec<RemoteEntry>> {
+            if remote_dir == "/content" {
+                Ok(vec![
+                    RemoteEntry {
+                        name: "sub".to_string(),
+                        is_dir: true,
+                        size_display: "-".to_string(),
+                    },
+                    RemoteEntry {
+                        name: "a.txt".to_string(),
+                        is_dir: false,
+                        size_display: "10 B".to_string(),
+                    },
+                ])
+            } else {
+                Ok(Vec::new())
+            }
+        }
+        fn preview_file(&self, _s: &str, _f: &str, _l: usize) -> AppResult<String> {
+            Ok("hello".to_string())
+        }
+    }
+    impl CommandRunner for MockServices {
+        fn run_capture(&self, _p: &str, _a: &[&str], _s: Option<&str>) -> AppResult<CommandOutput> {
+            Ok(CommandOutput {
+                status_code: 0,
+                stdout: String::new(),
+                stderr: String::new(),
+            })
+        }
+        fn run_interactive(&self, _p: &str, _a: &[&str]) -> AppResult<i32> {
+            Ok(0)
+        }
+        fn run_streaming(&self, _p: &str, _a: &[&str], _s: Option<&str>) -> AppResult<i32> {
+            Ok(0)
+        }
+        fn normalize_local_path(&self, raw: &str) -> String {
+            raw.trim().to_string()
+        }
+    }
+
+    struct MockUi {
+        selections: RefCell<VecDeque<MenuSelection>>,
+        lines: RefCell<VecDeque<ReadOutcome>>,
+        confirms: RefCell<VecDeque<Option<bool>>>,
+        seen_initial_selections: RefCell<Vec<Option<usize>>>,
+    }
+
+    impl MockUi {
+        fn new(
+            selections: Vec<MenuSelection>,
+            lines: Vec<&str>,
+            confirms: Vec<Option<bool>>,
+        ) -> Self {
+            Self {
+                selections: RefCell::new(selections.into()),
+                lines: RefCell::new(
+                    lines
+                        .into_iter()
+                        .map(|s| ReadOutcome::Line(s.to_string()))
+                        .collect(),
+                ),
+                confirms: RefCell::new(confirms.into()),
+                seen_initial_selections: RefCell::new(Vec::new()),
+            }
+        }
+    }
+
+    impl TerminalUi for MockUi {
+        fn clear_screen(&mut self) {}
+        fn draw_box_header(&mut self, _title: &str) {}
+        fn draw_inner_divider(&mut self) {}
+        fn draw_menu_separator(&mut self, _status: Option<&StatusBanner>) {}
+        fn show_loading(&mut self, _message: &str) {}
+        fn clear_loading(&mut self) {}
+        fn println(&mut self, _text: &str) {}
+        fn eprintln(&mut self, _text: &str) {}
+        fn read_line(&mut self, _prompt: &str, _path_completion: bool) -> ReadOutcome {
+            self.lines
+                .borrow_mut()
+                .pop_front()
+                .unwrap_or(ReadOutcome::Eof)
+        }
+        fn select_menu(&mut self, spec: &MenuSpec) -> MenuSelection {
+            if spec.title.starts_with("FILE MANAGER:") {
+                self.seen_initial_selections
+                    .borrow_mut()
+                    .push(spec.initial_selection);
+            }
+            self.selections
+                .borrow_mut()
+                .pop_front()
+                .unwrap_or(MenuSelection::Back)
+        }
+        fn confirm(&mut self, _prompt: &str, _default: bool) -> Option<bool> {
+            self.confirms.borrow_mut().pop_front().unwrap_or(None)
+        }
+        fn wait_for_key(&mut self, _hint: &str) {}
+    }
+
+    #[test]
+    fn files_menu_preserves_selection_across_actions_and_resets_on_cwd_change() {
+        let gw = MockGateway::default();
+        let svc = MockServices::default();
+        let mut menu = FilesMenu::new("s1", &gw, &svc, &svc, &svc);
+
+        // /content items: 0: ../, 1: sub/, 2: a.txt, 3: sep, 4: Upload, 5: GoToPath, ...
+        let mut ui = MockUi::new(
+            vec![
+                MenuSelection::Selected(2), // OpenFile("a.txt")
+                MenuSelection::Selected(0), // Quick preview in FILE menu
+                MenuSelection::Selected(1), // OpenDir("sub") -> cwd changes!
+                MenuSelection::Back,        // Exit
+            ],
+            vec![],
+            vec![],
+        );
+
+        let nav = menu.run(&mut ui).unwrap();
+        assert_eq!(nav, MenuNav::Back);
+        assert_eq!(
+            *ui.seen_initial_selections.borrow(),
+            vec![None, Some(2), None]
+        );
+    }
+
+    #[test]
+    fn files_menu_surfaces_actual_error_messages_on_failures() {
+        let temp_file = tempfile::NamedTempFile::new().unwrap();
+        let file_str = temp_file.path().to_string_lossy().into_owned();
+
+        let gw = MockGateway {
+            download_res: Err(AppError::Gateway("disk full".to_string())),
+            rm_res: Ok(2),
+        };
+        let svc = MockServices {
+            upload_res: Err(AppError::Gateway("429 rate limited".to_string())),
+        };
+        let menu = FilesMenu::new("s1", &gw, &svc, &svc, &svc);
+        let mut ui = MockUi::new(vec![], vec![&file_str, "."], vec![Some(true)]);
+
+        let (upload_banner, mutated) = menu.handle_upload_into(&mut ui, "/content");
+        assert!(!mutated);
+        assert_eq!(upload_banner.level, StatusLevel::Err);
+        assert!(upload_banner.message.contains("429 rate limited"));
+
+        let dl_banner = menu.handle_download_file(&mut ui, "/content/a.txt");
+        assert_eq!(dl_banner.level, StatusLevel::Err);
+        assert!(dl_banner.message.contains("disk full"));
+
+        let (rm_banner, rm_mutated) = menu.handle_delete_file(&mut ui, "/content/a.txt");
+        assert!(!rm_mutated);
+        assert_eq!(rm_banner.level, StatusLevel::Err);
+        assert!(rm_banner.message.contains("exit code 2"));
     }
 }

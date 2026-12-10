@@ -315,6 +315,24 @@ fn find_shortcut_match(spec: &MenuSpec, ch: char) -> Option<usize> {
         .map(|(idx, _)| idx)
 }
 
+fn initial_active_pos(selectable: &[SelectableEntry], initial_selection: Option<usize>) -> usize {
+    if selectable.is_empty() {
+        return 0;
+    }
+    let Some(target_idx) = initial_selection else {
+        return 0;
+    };
+    if let Some(pos) = selectable.iter().position(|e| e.item_idx == target_idx) {
+        return pos;
+    }
+    selectable
+        .iter()
+        .enumerate()
+        .min_by_key(|(_, e)| e.item_idx.abs_diff(target_idx))
+        .map(|(pos, _)| pos)
+        .unwrap_or(0)
+}
+
 fn move_vertical(selectable: &[SelectableEntry], current_pos: usize, delta: isize) -> usize {
     if selectable.is_empty() {
         return 0;
@@ -408,7 +426,7 @@ pub fn select_menu_impl(ui: &mut AnsiTerminalUi, spec: &MenuSpec) -> MenuSelecti
         Err(_) => return select_menu_non_tty(ui, spec, &rows),
     };
 
-    let mut active_pos = 0usize;
+    let mut active_pos = initial_active_pos(&selectable, spec.initial_selection);
 
     loop {
         let active_item_idx = selectable.get(active_pos).map(|e| e.item_idx);
@@ -419,8 +437,13 @@ pub fn select_menu_impl(ui: &mut AnsiTerminalUi, spec: &MenuSpec) -> MenuSelecti
             Err(_) => return MenuSelection::Eof,
         };
 
-        let Event::Key(key) = ev else {
-            continue;
+        let key = match ev {
+            Event::Key(key) => key,
+            Event::Resize(_, _) => {
+                ui.clear_screen();
+                continue;
+            }
+            _ => continue,
         };
 
         let is_press = key.kind == KeyEventKind::Press;
@@ -646,4 +669,78 @@ pub fn wait_for_key_impl(ui: &mut AnsiTerminalUi, hint: &str) {
     }
     print!("\r\n");
     let _ = io::stdout().flush();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{build_layout, initial_active_pos};
+    use crate::domain::{MenuItem, MenuSpec};
+
+    #[test]
+    fn initial_active_pos_defaults_to_zero_when_none_or_empty() {
+        let empty_spec = MenuSpec::new("Empty").items(vec![MenuItem::separator()]);
+        let (_, empty_sel) = build_layout(&empty_spec);
+        assert_eq!(initial_active_pos(&empty_sel, None), 0);
+        assert_eq!(initial_active_pos(&empty_sel, Some(3)), 0);
+
+        let spec = MenuSpec::new("Menu").items(vec![
+            MenuItem::group("Header"),
+            MenuItem::new("First"),
+            MenuItem::new("Second"),
+        ]);
+        let (_, sel) = build_layout(&spec);
+        assert_eq!(initial_active_pos(&sel, None), 0);
+        assert_eq!(sel[0].item_idx, 1);
+    }
+
+    #[test]
+    fn initial_active_pos_matches_exact_item_idx_with_headers_and_separators() {
+        let spec = MenuSpec::new("Menu").items(vec![
+            MenuItem::group("Section"),
+            MenuItem::new("Item A"),
+            MenuItem::separator(),
+            MenuItem::new("Item B"),
+            MenuItem::new("Disabled").disabled(true),
+            MenuItem::new("Item C"),
+        ]);
+        let (_, sel) = build_layout(&spec);
+        // Selectable item indices: [1 ("Item A"), 3 ("Item B"), 5 ("Item C")]
+        assert_eq!(initial_active_pos(&sel, Some(1)), 0);
+        assert_eq!(initial_active_pos(&sel, Some(3)), 1);
+        assert_eq!(initial_active_pos(&sel, Some(5)), 2);
+    }
+
+    #[test]
+    fn initial_active_pos_clamps_and_falls_back_to_nearest_valid_position() {
+        let spec = MenuSpec::new("Menu").items(vec![
+            MenuItem::group("Header"),                // idx 0 (not selectable)
+            MenuItem::new("First"),                   // idx 1 -> pos 0
+            MenuItem::new("Disabled").disabled(true), // idx 2 (not selectable)
+            MenuItem::new("Third"),                   // idx 3 -> pos 1
+            MenuItem::new("Fourth"),                  // idx 4 -> pos 2
+        ]);
+        let (_, sel) = build_layout(&spec);
+
+        // Before first selectable item -> pos 0 (idx 1)
+        assert_eq!(initial_active_pos(&sel, Some(0)), 0);
+        // Equidistant disabled item idx 2 -> nearest valid (pos 0, idx 1)
+        assert_eq!(initial_active_pos(&sel, Some(2)), 0);
+        // Beyond end (e.g. items removed after deletion) -> clamped to last valid pos 2 (idx 4)
+        assert_eq!(initial_active_pos(&sel, Some(99)), 2);
+    }
+
+    #[test]
+    fn initial_active_pos_works_with_two_column_layout() {
+        let spec = MenuSpec::new("Workspace").columns(2).items(vec![
+            MenuItem::group("Files & Sync"), // 0
+            MenuItem::new("Rsync"),          // 1 -> pos 0
+            MenuItem::new("Files"),          // 2 -> pos 1
+            MenuItem::separator(),           // 3
+            MenuItem::new("Back"),           // 4 -> pos 2
+        ]);
+        let (_, sel) = build_layout(&spec);
+        assert_eq!(initial_active_pos(&sel, Some(2)), 1);
+        assert_eq!(initial_active_pos(&sel, Some(4)), 2);
+        assert_eq!(initial_active_pos(&sel, Some(10)), 2);
+    }
 }
