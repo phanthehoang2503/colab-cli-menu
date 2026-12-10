@@ -5,7 +5,9 @@ use crate::domain::{
 };
 use crate::infra::browser;
 use crate::infra::ide::{self, IdeKind};
+use crate::infra::tunnel::TunnelManager;
 use crate::menus::files::FilesMenu;
+use crate::menus::tunnels::TunnelsMenu;
 use crate::menus::{prompt_input, PromptValue};
 use crate::ports::{
     ColabGateway, CommandRunner, LogStreamService, MenuScreen, RemoteFileBrowser, SyncService,
@@ -24,6 +26,7 @@ enum WorkspaceAction {
     Repl,
     OpenUrl,
     OpenIde,
+    Tunnels,
     Exec,
     RestartKernel,
     Status,
@@ -55,6 +58,7 @@ pub struct WorkspaceMenu<'a> {
     runner: &'a dyn CommandRunner,
     last_sync_paths: Option<(PathBuf, String)>,
     stopped: bool,
+    tunnel_manager: TunnelManager,
 }
 
 impl<'a> WorkspaceMenu<'a> {
@@ -67,6 +71,7 @@ impl<'a> WorkspaceMenu<'a> {
         remote_fs: &'a dyn RemoteFileBrowser,
         runner: &'a dyn CommandRunner,
     ) -> Self {
+        let tunnel_manager = TunnelManager::new(session.name.clone(), gateway.colab_bin());
         Self {
             session,
             gateway,
@@ -77,11 +82,21 @@ impl<'a> WorkspaceMenu<'a> {
             runner,
             last_sync_paths: None,
             stopped: false,
+            tunnel_manager,
         }
     }
 
     pub fn session_was_stopped(&self) -> bool {
         self.stopped
+    }
+
+    fn stop_tunnels_for_exclusive_ssh(&mut self, ui: &mut dyn TerminalUi) {
+        if self.tunnel_manager.is_running() {
+            self.tunnel_manager.stop_all();
+            ui.println(&format!(
+                "{YELLOW}Stopped active Web UI tunnel(s) to free Colab's SSH session slot.{RESET}"
+            ));
+        }
     }
 
     fn prompt_sync_paths(
@@ -778,9 +793,20 @@ impl MenuScreen for WorkspaceMenu<'_> {
                 MenuItem::with_shortcut('t', "Stream Server Log"),
                 Some(WorkspaceAction::StreamLog),
             );
+            let active_tunnels = self.tunnel_manager.active_count();
+            let tunnels_label = if active_tunnels > 0 {
+                format!("Web UI Tunnels ({active_tunnels} active)")
+            } else {
+                "Web UI Tunnels".to_string()
+            };
+
             push_item(
                 MenuItem::with_shortcut('v', "Open in VS Code / Cursor"),
                 Some(WorkspaceAction::OpenIde),
+            );
+            push_item(
+                MenuItem::with_shortcut('p', tunnels_label),
+                Some(WorkspaceAction::Tunnels),
             );
 
             push_item(MenuItem::separator(), None);
@@ -793,12 +819,21 @@ impl MenuScreen for WorkspaceMenu<'_> {
                 Some(WorkspaceAction::Back),
             );
 
-            let spec = MenuSpec::new(format!("WORKSPACE: {}", self.session.name))
-                .breadcrumb(format!("Main › Sessions › {}", self.session.name))
-                .status_pill(format!(
+            let status_pill = if active_tunnels > 0 {
+                format!(
+                    "● {} · {} · {} tunnel(s)",
+                    self.session.accelerator, self.session.machine_shape, active_tunnels
+                )
+            } else {
+                format!(
                     "● {} · {}",
                     self.session.accelerator, self.session.machine_shape
-                ))
+                )
+            };
+
+            let spec = MenuSpec::new(format!("WORKSPACE: {}", self.session.name))
+                .breadcrumb(format!("Main › Sessions › {}", self.session.name))
+                .status_pill(status_pill)
                 .banner(last_status.take())
                 .initial_selection(last_selected)
                 .columns(2)
@@ -845,6 +880,7 @@ impl MenuScreen for WorkspaceMenu<'_> {
                 WorkspaceAction::MountDrive => last_status = Some(self.handle_mount_drive(ui)),
                 WorkspaceAction::Ssh => {
                     ui.println("");
+                    self.stop_tunnels_for_exclusive_ssh(ui);
                     ui.println(&format!(
                         "{CYAN}Connecting SSH to '{}'... [Type 'exit' to disconnect]{RESET}",
                         self.session.name
@@ -862,7 +898,17 @@ impl MenuScreen for WorkspaceMenu<'_> {
                     last_status = Some(StatusBanner::ok("Exited Python REPL"));
                 }
                 WorkspaceAction::OpenUrl => last_status = Some(self.handle_open_url(ui)),
-                WorkspaceAction::OpenIde => last_status = Some(self.handle_open_ide(ui)),
+                WorkspaceAction::OpenIde => {
+                    self.stop_tunnels_for_exclusive_ssh(ui);
+                    last_status = Some(self.handle_open_ide(ui));
+                }
+                WorkspaceAction::Tunnels => {
+                    let mut tunnels =
+                        TunnelsMenu::new(&self.session.name, &mut self.tunnel_manager, self.runner);
+                    if tunnels.run(ui)? == MenuNav::Exit {
+                        return Ok(MenuNav::Exit);
+                    }
+                }
                 WorkspaceAction::Exec => last_status = Some(self.handle_exec(ui)),
                 WorkspaceAction::RestartKernel => {
                     last_status = Some(self.handle_restart_kernel(ui));
@@ -892,6 +938,7 @@ impl MenuScreen for WorkspaceMenu<'_> {
                     ui.wait_for_key("Press any key to go back...");
                 }
                 WorkspaceAction::StopSession => {
+                    self.stop_tunnels_for_exclusive_ssh(ui);
                     let (stopped, banner) = self.handle_stop(ui);
                     if stopped {
                         return Ok(MenuNav::Back);

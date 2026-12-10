@@ -3,6 +3,7 @@ pub mod files;
 pub mod main_menu;
 pub mod new_session;
 pub mod sessions;
+pub mod tunnels;
 pub mod workspace;
 
 use crate::domain::ReadOutcome;
