@@ -562,13 +562,14 @@ impl<'a> WorkspaceMenu<'a> {
 
     fn handle_open_ide(&self, ui: &mut dyn TerminalUi) -> StatusBanner {
         let detected = ide::detect_installed_ides();
-        self.handle_open_ide_with(ui, &detected)
+        self.handle_open_ide_with(ui, &detected, None)
     }
 
     fn handle_open_ide_with(
         &self,
         ui: &mut dyn TerminalUi,
         detected: &[(IdeKind, String)],
+        home_override: Option<&Path>,
     ) -> StatusBanner {
         let mut items = Vec::new();
         let mut actions: Vec<Option<IdePickAction>> = Vec::new();
@@ -630,11 +631,21 @@ impl<'a> WorkspaceMenu<'a> {
             Err(()) => {
                 ui.println("");
                 ui.show_loading("Updating SSH config...");
-                let res = ide::configure_ssh_host(
-                    self.runner,
-                    self.gateway.colab_bin(),
-                    &self.session.name,
-                );
+                let res = match home_override {
+                    Some(home) => ide::configure_ssh_host_with(
+                        self.runner,
+                        self.gateway.colab_bin(),
+                        &self.session.name,
+                        home,
+                        false,
+                        None,
+                    ),
+                    None => ide::configure_ssh_host(
+                        self.runner,
+                        self.gateway.colab_bin(),
+                        &self.session.name,
+                    ),
+                };
                 ui.clear_loading();
                 match res {
                     Ok(setup) => {
@@ -684,13 +695,25 @@ impl<'a> WorkspaceMenu<'a> {
                 };
 
                 ui.show_loading(&format!("Configuring SSH & launching {}...", kind.label()));
-                let res = ide::launch_ide(
-                    self.runner,
-                    self.gateway.colab_bin(),
-                    &self.session.name,
-                    bin,
-                    &remote_dir,
-                );
+                let res = match home_override {
+                    Some(home) => ide::launch_ide_with(
+                        self.runner,
+                        self.gateway.colab_bin(),
+                        &self.session.name,
+                        bin,
+                        &remote_dir,
+                        home,
+                        false,
+                        None,
+                    ),
+                    None => ide::launch_ide(
+                        self.runner,
+                        self.gateway.colab_bin(),
+                        &self.session.name,
+                        bin,
+                        &remote_dir,
+                    ),
+                };
                 ui.clear_loading();
 
                 match res {
@@ -1377,13 +1400,17 @@ mod tests {
         }
 
         // Index 0 = group header, Index 1 = first detected IDE
+        let tmp_home = tempfile::tempdir().unwrap();
         let mut ui = IdeMockUi {
             inner: MockUi::new(vec![""], vec![]),
             selection: MenuSelection::Selected(1),
         };
         let detected = vec![(IdeKind::Cursor, "/usr/bin/cursor".to_string())];
-        let banner = ws.handle_open_ide_with(&mut ui, &detected);
+        let banner = ws.handle_open_ide_with(&mut ui, &detected, Some(tmp_home.path()));
         assert_eq!(banner.level, StatusLevel::Ok);
+
+        let ssh_cfg = std::fs::read_to_string(tmp_home.path().join(".ssh").join("config")).unwrap();
+        assert!(ssh_cfg.contains("Host colab-s1"));
 
         let calls = svc.capture_calls.lock().unwrap();
         let ide_call = calls

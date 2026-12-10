@@ -238,7 +238,7 @@ pub fn configure_ssh_host(
     )
 }
 
-fn configure_ssh_host_with(
+pub(crate) fn configure_ssh_host_with(
     runner: &dyn CommandRunner,
     colab_bin: &str,
     session: &str,
@@ -279,14 +279,19 @@ pub fn detect_installed_ides() -> Vec<(IdeKind, String)> {
         .collect()
 }
 
-pub fn launch_ide(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn launch_ide_with(
     runner: &dyn CommandRunner,
     colab_bin: &str,
     session: &str,
     ide_bin: &str,
     remote_dir: &str,
+    home_dir: &Path,
+    is_wsl_env: bool,
+    wsl_distro: Option<&str>,
 ) -> AppResult<IdeSetupResult> {
-    let setup = configure_ssh_host(runner, colab_bin, session)?;
+    let setup =
+        configure_ssh_host_with(runner, colab_bin, session, home_dir, is_wsl_env, wsl_distro)?;
     SshTransport::new(colab_bin).close_control_master(runner, session);
 
     let remote_arg = format!("ssh-remote+{}", setup.host_alias);
@@ -310,6 +315,33 @@ pub fn launch_ide(
             },
         })
     }
+}
+
+pub fn launch_ide(
+    runner: &dyn CommandRunner,
+    colab_bin: &str,
+    session: &str,
+    ide_bin: &str,
+    remote_dir: &str,
+) -> AppResult<IdeSetupResult> {
+    let home = resolve_home_dir().ok_or_else(|| {
+        AppError::Io("Could not determine home directory (HOME / USERPROFILE)".to_string())
+    })?;
+    let distro = std::env::var("WSL_DISTRO_NAME")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    launch_ide_with(
+        runner,
+        colab_bin,
+        session,
+        ide_bin,
+        remote_dir,
+        &home,
+        browser::is_wsl(),
+        distro.as_deref(),
+    )
 }
 
 #[cfg(test)]
@@ -478,9 +510,22 @@ mod tests {
 
     #[test]
     fn launch_ide_clears_control_master_and_passes_remote_ssh_arg() {
+        let tmp_home = tempfile::tempdir().unwrap();
         let runner = MockRunner::new(None, 0);
-        let setup = launch_ide(&runner, "colab", "my_gpu", "cursor", "/content/proj").unwrap();
+        let setup = launch_ide_with(
+            &runner,
+            "colab",
+            "my_gpu",
+            "cursor",
+            "/content/proj",
+            tmp_home.path(),
+            false,
+            None,
+        )
+        .unwrap();
         assert_eq!(setup.host_alias, "colab-my_gpu");
+        let cfg = fs::read_to_string(tmp_home.path().join(".ssh").join("config")).unwrap();
+        assert!(cfg.contains("Host colab-my_gpu"));
 
         let calls = runner.calls.lock().unwrap();
         assert!(calls.iter().any(|(prog, args, _)| {
