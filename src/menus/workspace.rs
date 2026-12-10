@@ -4,6 +4,7 @@ use crate::domain::{
     AppResult, MenuItem, MenuNav, MenuSelection, MenuSpec, SessionInfo, StatusBanner,
 };
 use crate::infra::browser;
+use crate::infra::ide::{self, IdeKind};
 use crate::menus::files::FilesMenu;
 use crate::menus::{prompt_input, PromptValue};
 use crate::ports::{
@@ -22,6 +23,7 @@ enum WorkspaceAction {
     Ssh,
     Repl,
     OpenUrl,
+    OpenIde,
     Exec,
     RestartKernel,
     Status,
@@ -34,6 +36,12 @@ enum WorkspaceAction {
 enum LogPickAction {
     Detected(usize),
     Manual,
+    Cancel,
+}
+
+enum IdePickAction {
+    Launch(usize),
+    ConfigOnly,
     Cancel,
 }
 
@@ -536,6 +544,167 @@ impl<'a> WorkspaceMenu<'a> {
         ui.wait_for_key("Press any key to go back...");
         banner
     }
+
+    fn handle_open_ide(&self, ui: &mut dyn TerminalUi) -> StatusBanner {
+        let detected = ide::detect_installed_ides();
+        self.handle_open_ide_with(ui, &detected)
+    }
+
+    fn handle_open_ide_with(
+        &self,
+        ui: &mut dyn TerminalUi,
+        detected: &[(IdeKind, String)],
+    ) -> StatusBanner {
+        let mut items = Vec::new();
+        let mut actions: Vec<Option<IdePickAction>> = Vec::new();
+
+        if detected.is_empty() {
+            items.push(MenuItem::group(
+                "No IDE CLI found on PATH (code / cursor / windsurf)",
+            ));
+            actions.push(None);
+        } else {
+            items.push(MenuItem::group("Detected IDEs"));
+            actions.push(None);
+            for (i, (kind, bin)) in detected.iter().enumerate() {
+                let mut item = MenuItem::new(format!("Open in {}", kind.label()))
+                    .description(format!("Binary: {bin}"));
+                if let Some(ch) = char::from_digit((i + 1) as u32, 10) {
+                    if i < 9 {
+                        item = item.shortcut(ch);
+                    }
+                }
+                items.push(item);
+                actions.push(Some(IdePickAction::Launch(i)));
+            }
+        }
+
+        items.push(MenuItem::separator());
+        actions.push(None);
+
+        items.push(
+            MenuItem::with_shortcut('c', "Write ~/.ssh/config only")
+                .description("Configure SSH host alias and copy `ssh <host>` command"),
+        );
+        actions.push(Some(IdePickAction::ConfigOnly));
+
+        items.push(MenuItem::with_shortcut('q', "Cancel"));
+        actions.push(Some(IdePickAction::Cancel));
+
+        let spec = MenuSpec::new("IDE REMOTE-SSH LAUNCHER")
+            .breadcrumb(format!("Main › Sessions › {} › IDE", self.session.name))
+            .status_pill(format!("host: {}", ide::ssh_host_alias(&self.session.name)))
+            .items(items)
+            .footer_hint("↑↓ Move · Enter Select · 1-3 IDE · c SSH Config Only · q/Esc Cancel");
+
+        let picked = match ui.select_menu(&spec) {
+            MenuSelection::Selected(idx) => match actions.get(idx).and_then(|a| a.as_ref()) {
+                Some(IdePickAction::Launch(i)) => Some(Ok(*i)),
+                Some(IdePickAction::ConfigOnly) => Some(Err(())),
+                Some(IdePickAction::Cancel) | None => None,
+            },
+            MenuSelection::Shortcut('c' | 'C') => Some(Err(())),
+            _ => None,
+        };
+
+        let Some(choice) = picked else {
+            return StatusBanner::warn("IDE launch cancelled");
+        };
+
+        match choice {
+            Err(()) => {
+                ui.println("");
+                ui.show_loading("Updating SSH config...");
+                let res = ide::configure_ssh_host(
+                    self.runner,
+                    self.gateway.colab_bin(),
+                    &self.session.name,
+                );
+                ui.clear_loading();
+                match res {
+                    Ok(setup) => {
+                        let ssh_cmd = format!("ssh {}", setup.host_alias);
+                        let copied = browser::copy_to_clipboard(self.runner, &ssh_cmd).is_ok();
+                        ui.println(&format!(
+                            "{GREEN}✓ SSH host '{}' configured.{RESET}",
+                            setup.host_alias
+                        ));
+                        for path in &setup.updated_configs {
+                            ui.println(&format!("  • {}", path.display()));
+                        }
+                        if copied {
+                            ui.println(&format!("  Copied command: {CYAN}{ssh_cmd}{RESET}"));
+                        } else {
+                            ui.println(&format!("  Connect with:   {CYAN}{ssh_cmd}{RESET}"));
+                        }
+                        ui.wait_for_key("Press any key to go back...");
+                        StatusBanner::ok(format!("SSH config updated for '{}'", setup.host_alias))
+                    }
+                    Err(e) => {
+                        ui.eprintln(&format!("{RED}{e}{RESET}"));
+                        ui.wait_for_key("Press any key to go back...");
+                        StatusBanner::err(format!("SSH config failed: {e}"))
+                    }
+                }
+            }
+            Ok(idx) => {
+                let (kind, bin) = &detected[idx];
+                let default_dir = self
+                    .last_sync_paths
+                    .as_ref()
+                    .map(|(_, r)| r.as_str())
+                    .unwrap_or("/content");
+                ui.println("");
+                let remote_dir = match prompt_input(
+                    ui,
+                    &format!("Remote folder on Colab [default: {default_dir}, q: cancel]: "),
+                    false,
+                    true,
+                ) {
+                    PromptValue::Value(v) if v.is_empty() => default_dir.to_string(),
+                    PromptValue::Value(v) => v,
+                    PromptValue::Cancelled | PromptValue::Eof => {
+                        return StatusBanner::warn("IDE launch cancelled");
+                    }
+                };
+
+                ui.show_loading(&format!("Configuring SSH & launching {}...", kind.label()));
+                let res = ide::launch_ide(
+                    self.runner,
+                    self.gateway.colab_bin(),
+                    &self.session.name,
+                    bin,
+                    &remote_dir,
+                );
+                ui.clear_loading();
+
+                match res {
+                    Ok(setup) => {
+                        ui.println(&format!(
+                            "{GREEN}✓ Launched {} on '{}':'{}'{RESET}",
+                            kind.label(),
+                            setup.host_alias,
+                            remote_dir
+                        ));
+                        for path in &setup.updated_configs {
+                            ui.println(&format!("  • SSH config: {}", path.display()));
+                        }
+                        ui.wait_for_key("Press any key to go back...");
+                        StatusBanner::ok(format!(
+                            "Launched {} ({})",
+                            kind.label(),
+                            setup.host_alias
+                        ))
+                    }
+                    Err(e) => {
+                        ui.eprintln(&format!("{RED}{e}{RESET}"));
+                        ui.wait_for_key("Press any key to go back...");
+                        StatusBanner::err(format!("Failed to launch {}: {e}", kind.label()))
+                    }
+                }
+            }
+        }
+    }
 }
 
 impl MenuScreen for WorkspaceMenu<'_> {
@@ -608,6 +777,10 @@ impl MenuScreen for WorkspaceMenu<'_> {
             push_item(
                 MenuItem::with_shortcut('t', "Stream Server Log"),
                 Some(WorkspaceAction::StreamLog),
+            );
+            push_item(
+                MenuItem::with_shortcut('v', "Open in VS Code / Cursor"),
+                Some(WorkspaceAction::OpenIde),
             );
 
             push_item(MenuItem::separator(), None);
@@ -689,6 +862,7 @@ impl MenuScreen for WorkspaceMenu<'_> {
                     last_status = Some(StatusBanner::ok("Exited Python REPL"));
                 }
                 WorkspaceAction::OpenUrl => last_status = Some(self.handle_open_url(ui)),
+                WorkspaceAction::OpenIde => last_status = Some(self.handle_open_ide(ui)),
                 WorkspaceAction::Exec => last_status = Some(self.handle_exec(ui)),
                 WorkspaceAction::RestartKernel => {
                     last_status = Some(self.handle_restart_kernel(ui));
@@ -744,6 +918,7 @@ mod tests {
         AppError, AppResult, CommandOutput, MenuSelection, MenuSpec, NewSessionConfig, ReadOutcome,
         RemoteEntry, SessionInfo, StatusBanner, StatusLevel, TokenInfo,
     };
+    use crate::infra::ide::IdeKind;
     use crate::ports::{
         ColabGateway, CommandRunner, LogStreamService, RemoteFileBrowser, SyncService, TerminalUi,
         TransferService,
@@ -1119,5 +1294,58 @@ mod tests {
             .1
             .iter()
             .any(|arg| arg == "https://colab.research.google.com/drive/xyz123"));
+    }
+
+    #[test]
+    fn handle_open_ide_with_launches_selected_ide_and_defaults_remote_dir() {
+        let gw = MockGateway::default();
+        let svc = MockServices::default();
+        let ws = WorkspaceMenu::new(test_session(), &gw, &svc, &svc, &svc, &svc, &svc);
+
+        struct IdeMockUi {
+            inner: MockUi,
+            selection: MenuSelection,
+        }
+        impl TerminalUi for IdeMockUi {
+            fn clear_screen(&mut self) {}
+            fn draw_box_header(&mut self, _t: &str) {}
+            fn draw_inner_divider(&mut self) {}
+            fn draw_menu_separator(&mut self, _s: Option<&StatusBanner>) {}
+            fn show_loading(&mut self, _m: &str) {}
+            fn clear_loading(&mut self) {}
+            fn println(&mut self, t: &str) {
+                self.inner.println(t);
+            }
+            fn eprintln(&mut self, _t: &str) {}
+            fn read_line(&mut self, p: &str, c: bool) -> ReadOutcome {
+                self.inner.read_line(p, c)
+            }
+            fn select_menu(&mut self, _spec: &MenuSpec) -> MenuSelection {
+                self.selection
+            }
+            fn confirm(&mut self, p: &str, d: bool) -> Option<bool> {
+                self.inner.confirm(p, d)
+            }
+            fn wait_for_key(&mut self, _h: &str) {}
+        }
+
+        // Index 0 = group header, Index 1 = first detected IDE
+        let mut ui = IdeMockUi {
+            inner: MockUi::new(vec![""], vec![]),
+            selection: MenuSelection::Selected(1),
+        };
+        let detected = vec![(IdeKind::Cursor, "/usr/bin/cursor".to_string())];
+        let banner = ws.handle_open_ide_with(&mut ui, &detected);
+        assert_eq!(banner.level, StatusLevel::Ok);
+
+        let calls = svc.capture_calls.lock().unwrap();
+        let ide_call = calls
+            .iter()
+            .find(|(prog, _, _)| prog == "/usr/bin/cursor")
+            .expect("expected cursor launch");
+        assert_eq!(
+            ide_call.1,
+            vec!["--remote", "ssh-remote+colab-s1", "/content"]
+        );
     }
 }

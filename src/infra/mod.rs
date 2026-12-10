@@ -1,5 +1,6 @@
 pub mod browser;
 pub mod colab_cli;
+pub mod ide;
 pub mod log_stream;
 pub mod remote_fs;
 pub mod runner;

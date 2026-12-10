@@ -32,7 +32,7 @@ fn fnv1a_64(input: &str) -> u64 {
     hash
 }
 
-fn quote_proxy_arg_for(s: &str, is_windows: bool) -> String {
+pub(crate) fn quote_proxy_arg_for(s: &str, is_windows: bool) -> String {
     if is_windows {
         let is_safe = !s.is_empty()
             && s.bytes().all(|b| {

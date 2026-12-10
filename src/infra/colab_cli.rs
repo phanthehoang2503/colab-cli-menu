@@ -173,10 +173,19 @@ fn non_empty_env(name: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-fn resolve_home_dir() -> Option<PathBuf> {
+pub(crate) fn resolve_home_dir() -> Option<PathBuf> {
     non_empty_env("HOME")
         .or_else(|| non_empty_env("USERPROFILE"))
         .map(PathBuf::from)
+}
+
+pub(crate) fn find_in_path(binary: &str) -> Option<String> {
+    find_in_path_with(
+        binary,
+        std::env::var_os("PATH").as_ref(),
+        std::env::var("PATHEXT").ok().as_deref(),
+        cfg!(windows),
+    )
 }
 
 fn find_in_path_with(
