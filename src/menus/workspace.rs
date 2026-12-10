@@ -3,7 +3,11 @@ use std::path::{Path, PathBuf};
 use crate::domain::{
     AppResult, MenuItem, MenuNav, MenuSelection, MenuSpec, SessionInfo, StatusBanner,
 };
+use crate::infra::browser;
+use crate::infra::ide::{self, IdeKind};
+use crate::infra::tunnel::TunnelManager;
 use crate::menus::files::FilesMenu;
+use crate::menus::tunnels::TunnelsMenu;
 use crate::menus::{prompt_input, PromptValue};
 use crate::ports::{
     ColabGateway, CommandRunner, LogStreamService, MenuScreen, RemoteFileBrowser, SyncService,
@@ -21,6 +25,8 @@ enum WorkspaceAction {
     Ssh,
     Repl,
     OpenUrl,
+    OpenIde,
+    Tunnels,
     Exec,
     RestartKernel,
     Status,
@@ -36,6 +42,12 @@ enum LogPickAction {
     Cancel,
 }
 
+enum IdePickAction {
+    Launch(usize),
+    ConfigOnly,
+    Cancel,
+}
+
 pub struct WorkspaceMenu<'a> {
     session: SessionInfo,
     gateway: &'a dyn ColabGateway,
@@ -46,6 +58,7 @@ pub struct WorkspaceMenu<'a> {
     runner: &'a dyn CommandRunner,
     last_sync_paths: Option<(PathBuf, String)>,
     stopped: bool,
+    tunnel_manager: TunnelManager,
 }
 
 impl<'a> WorkspaceMenu<'a> {
@@ -58,6 +71,7 @@ impl<'a> WorkspaceMenu<'a> {
         remote_fs: &'a dyn RemoteFileBrowser,
         runner: &'a dyn CommandRunner,
     ) -> Self {
+        let tunnel_manager = TunnelManager::new(session.name.clone(), gateway.colab_bin());
         Self {
             session,
             gateway,
@@ -68,11 +82,21 @@ impl<'a> WorkspaceMenu<'a> {
             runner,
             last_sync_paths: None,
             stopped: false,
+            tunnel_manager,
         }
     }
 
     pub fn session_was_stopped(&self) -> bool {
         self.stopped
+    }
+
+    fn stop_tunnels_for_exclusive_ssh(&mut self, ui: &mut dyn TerminalUi) {
+        if self.tunnel_manager.is_running() {
+            self.tunnel_manager.stop_all();
+            ui.println(&format!(
+                "{YELLOW}Stopped active Web UI tunnel(s) to free Colab's SSH session slot.{RESET}"
+            ));
+        }
     }
 
     fn prompt_sync_paths(
@@ -477,6 +501,248 @@ impl<'a> WorkspaceMenu<'a> {
             _ => (false, StatusBanner::warn("Session stop cancelled")),
         }
     }
+
+    fn handle_open_url(&self, ui: &mut dyn TerminalUi) -> StatusBanner {
+        ui.println("");
+        ui.show_loading("Fetching session URL...");
+        let res = self.gateway.url(&self.session.name);
+        ui.clear_loading();
+
+        let banner = match res {
+            Ok(out) => {
+                let text = out.combined_output();
+                if !text.is_empty() {
+                    ui.println(&text);
+                }
+                if !out.success() {
+                    StatusBanner::err(if text.trim().is_empty() {
+                        format!("Failed to get URL (exit code {})", out.status_code)
+                    } else {
+                        format!("Failed to get URL: {}", text.trim())
+                    })
+                } else if let Some(url) = browser::extract_first_url(&text) {
+                    let copied = browser::copy_to_clipboard(self.runner, &url).is_ok();
+                    match browser::open_url(self.runner, &url) {
+                        Ok(()) => {
+                            let suffix = if copied {
+                                " and copied to clipboard"
+                            } else {
+                                ""
+                            };
+                            ui.println(&format!("{GREEN}✓ Opened in browser{suffix}.{RESET}"));
+                            StatusBanner::ok(format!("Opened session URL in browser{suffix}"))
+                        }
+                        Err(err) => {
+                            ui.println(&format!(
+                                "{YELLOW}Could not open browser automatically: {err}{RESET}"
+                            ));
+                            if copied {
+                                ui.println(&format!(
+                                    "{GREEN}✓ URL copied to clipboard. Open manually: {url}{RESET}"
+                                ));
+                                StatusBanner::warn("URL copied to clipboard (open manually)")
+                            } else {
+                                StatusBanner::warn("Browser launch failed — see URL above")
+                            }
+                        }
+                    }
+                } else {
+                    StatusBanner::warn("No URL found in output")
+                }
+            }
+            Err(e) => {
+                ui.eprintln(&format!("{RED}{e}{RESET}"));
+                StatusBanner::err(format!("Failed to get URL: {e}"))
+            }
+        };
+
+        ui.wait_for_key("Press any key to go back...");
+        banner
+    }
+
+    fn handle_open_ide(&self, ui: &mut dyn TerminalUi) -> StatusBanner {
+        let detected = ide::detect_installed_ides();
+        self.handle_open_ide_with(ui, &detected, None)
+    }
+
+    fn handle_open_ide_with(
+        &self,
+        ui: &mut dyn TerminalUi,
+        detected: &[(IdeKind, String)],
+        home_override: Option<&Path>,
+    ) -> StatusBanner {
+        let mut items = Vec::new();
+        let mut actions: Vec<Option<IdePickAction>> = Vec::new();
+
+        if detected.is_empty() {
+            items.push(MenuItem::group(
+                "No IDE CLI found on PATH (code / cursor / windsurf)",
+            ));
+            actions.push(None);
+        } else {
+            items.push(MenuItem::group("Detected IDEs"));
+            actions.push(None);
+            for (i, (kind, bin)) in detected.iter().enumerate() {
+                let mut item = MenuItem::new(format!("Open in {}", kind.label()))
+                    .description(format!("Binary: {bin}"));
+                if let Some(ch) = char::from_digit((i + 1) as u32, 10) {
+                    if i < 9 {
+                        item = item.shortcut(ch);
+                    }
+                }
+                items.push(item);
+                actions.push(Some(IdePickAction::Launch(i)));
+            }
+        }
+
+        items.push(MenuItem::separator());
+        actions.push(None);
+
+        items.push(
+            MenuItem::with_shortcut('c', "Write ~/.ssh/config only")
+                .description("Configure SSH host alias and copy `ssh <host>` command"),
+        );
+        actions.push(Some(IdePickAction::ConfigOnly));
+
+        items.push(MenuItem::with_shortcut('q', "Cancel"));
+        actions.push(Some(IdePickAction::Cancel));
+
+        let spec = MenuSpec::new("IDE REMOTE-SSH LAUNCHER")
+            .breadcrumb(format!("Main › Sessions › {} › IDE", self.session.name))
+            .status_pill(format!("host: {}", ide::ssh_host_alias(&self.session.name)))
+            .items(items)
+            .footer_hint("↑↓ Move · Enter Select · 1-3 IDE · c SSH Config Only · q/Esc Cancel");
+
+        let picked = match ui.select_menu(&spec) {
+            MenuSelection::Selected(idx) => match actions.get(idx).and_then(|a| a.as_ref()) {
+                Some(IdePickAction::Launch(i)) => Some(Ok(*i)),
+                Some(IdePickAction::ConfigOnly) => Some(Err(())),
+                Some(IdePickAction::Cancel) | None => None,
+            },
+            MenuSelection::Shortcut('c' | 'C') => Some(Err(())),
+            _ => None,
+        };
+
+        let Some(choice) = picked else {
+            return StatusBanner::warn("IDE launch cancelled");
+        };
+
+        match choice {
+            Err(()) => {
+                ui.println("");
+                ui.show_loading("Updating SSH config...");
+                let res = match home_override {
+                    Some(home) => ide::configure_ssh_host_with(
+                        self.runner,
+                        self.gateway.colab_bin(),
+                        &self.session.name,
+                        home,
+                        false,
+                        None,
+                    ),
+                    None => ide::configure_ssh_host(
+                        self.runner,
+                        self.gateway.colab_bin(),
+                        &self.session.name,
+                    ),
+                };
+                ui.clear_loading();
+                match res {
+                    Ok(setup) => {
+                        let ssh_cmd = format!("ssh {}", setup.host_alias);
+                        let copied = browser::copy_to_clipboard(self.runner, &ssh_cmd).is_ok();
+                        ui.println(&format!(
+                            "{GREEN}✓ SSH host '{}' configured.{RESET}",
+                            setup.host_alias
+                        ));
+                        for path in &setup.updated_configs {
+                            ui.println(&format!("  • {}", path.display()));
+                        }
+                        if copied {
+                            ui.println(&format!("  Copied command: {CYAN}{ssh_cmd}{RESET}"));
+                        } else {
+                            ui.println(&format!("  Connect with:   {CYAN}{ssh_cmd}{RESET}"));
+                        }
+                        ui.wait_for_key("Press any key to go back...");
+                        StatusBanner::ok(format!("SSH config updated for '{}'", setup.host_alias))
+                    }
+                    Err(e) => {
+                        ui.eprintln(&format!("{RED}{e}{RESET}"));
+                        ui.wait_for_key("Press any key to go back...");
+                        StatusBanner::err(format!("SSH config failed: {e}"))
+                    }
+                }
+            }
+            Ok(idx) => {
+                let (kind, bin) = &detected[idx];
+                let default_dir = self
+                    .last_sync_paths
+                    .as_ref()
+                    .map(|(_, r)| r.as_str())
+                    .unwrap_or("/content");
+                ui.println("");
+                let remote_dir = match prompt_input(
+                    ui,
+                    &format!("Remote folder on Colab [default: {default_dir}, q: cancel]: "),
+                    false,
+                    true,
+                ) {
+                    PromptValue::Value(v) if v.is_empty() => default_dir.to_string(),
+                    PromptValue::Value(v) => v,
+                    PromptValue::Cancelled | PromptValue::Eof => {
+                        return StatusBanner::warn("IDE launch cancelled");
+                    }
+                };
+
+                ui.show_loading(&format!("Configuring SSH & launching {}...", kind.label()));
+                let res = match home_override {
+                    Some(home) => ide::launch_ide_with(
+                        self.runner,
+                        self.gateway.colab_bin(),
+                        &self.session.name,
+                        bin,
+                        &remote_dir,
+                        home,
+                        false,
+                        None,
+                    ),
+                    None => ide::launch_ide(
+                        self.runner,
+                        self.gateway.colab_bin(),
+                        &self.session.name,
+                        bin,
+                        &remote_dir,
+                    ),
+                };
+                ui.clear_loading();
+
+                match res {
+                    Ok(setup) => {
+                        ui.println(&format!(
+                            "{GREEN}✓ Launched {} on '{}':'{}'{RESET}",
+                            kind.label(),
+                            setup.host_alias,
+                            remote_dir
+                        ));
+                        for path in &setup.updated_configs {
+                            ui.println(&format!("  • SSH config: {}", path.display()));
+                        }
+                        ui.wait_for_key("Press any key to go back...");
+                        StatusBanner::ok(format!(
+                            "Launched {} ({})",
+                            kind.label(),
+                            setup.host_alias
+                        ))
+                    }
+                    Err(e) => {
+                        ui.eprintln(&format!("{RED}{e}{RESET}"));
+                        ui.wait_for_key("Press any key to go back...");
+                        StatusBanner::err(format!("Failed to launch {}: {e}", kind.label()))
+                    }
+                }
+            }
+        }
+    }
 }
 
 impl MenuScreen for WorkspaceMenu<'_> {
@@ -550,6 +816,21 @@ impl MenuScreen for WorkspaceMenu<'_> {
                 MenuItem::with_shortcut('t', "Stream Server Log"),
                 Some(WorkspaceAction::StreamLog),
             );
+            let active_tunnels = self.tunnel_manager.active_count();
+            let tunnels_label = if active_tunnels > 0 {
+                format!("Web UI Tunnels ({active_tunnels} active)")
+            } else {
+                "Web UI Tunnels".to_string()
+            };
+
+            push_item(
+                MenuItem::with_shortcut('v', "Open in VS Code / Cursor"),
+                Some(WorkspaceAction::OpenIde),
+            );
+            push_item(
+                MenuItem::with_shortcut('p', tunnels_label),
+                Some(WorkspaceAction::Tunnels),
+            );
 
             push_item(MenuItem::separator(), None);
             push_item(
@@ -561,12 +842,21 @@ impl MenuScreen for WorkspaceMenu<'_> {
                 Some(WorkspaceAction::Back),
             );
 
-            let spec = MenuSpec::new(format!("WORKSPACE: {}", self.session.name))
-                .breadcrumb(format!("Main › Sessions › {}", self.session.name))
-                .status_pill(format!(
+            let status_pill = if active_tunnels > 0 {
+                format!(
+                    "● {} · {} · {} tunnel(s)",
+                    self.session.accelerator, self.session.machine_shape, active_tunnels
+                )
+            } else {
+                format!(
                     "● {} · {}",
                     self.session.accelerator, self.session.machine_shape
-                ))
+                )
+            };
+
+            let spec = MenuSpec::new(format!("WORKSPACE: {}", self.session.name))
+                .breadcrumb(format!("Main › Sessions › {}", self.session.name))
+                .status_pill(status_pill)
                 .banner(last_status.take())
                 .initial_selection(last_selected)
                 .columns(2)
@@ -613,6 +903,7 @@ impl MenuScreen for WorkspaceMenu<'_> {
                 WorkspaceAction::MountDrive => last_status = Some(self.handle_mount_drive(ui)),
                 WorkspaceAction::Ssh => {
                     ui.println("");
+                    self.stop_tunnels_for_exclusive_ssh(ui);
                     ui.println(&format!(
                         "{CYAN}Connecting SSH to '{}'... [Type 'exit' to disconnect]{RESET}",
                         self.session.name
@@ -629,29 +920,17 @@ impl MenuScreen for WorkspaceMenu<'_> {
                     let _ = self.gateway.repl(&self.session.name);
                     last_status = Some(StatusBanner::ok("Exited Python REPL"));
                 }
-                WorkspaceAction::OpenUrl => {
-                    ui.println("");
-                    ui.show_loading("Fetching session URL...");
-                    let res = self.gateway.url(&self.session.name);
-                    ui.clear_loading();
-                    last_status = Some(match res {
-                        Ok(out) => {
-                            let text = out.combined_output();
-                            if !text.is_empty() {
-                                ui.println(&text);
-                            }
-                            if out.success() {
-                                StatusBanner::ok("Browser URL fetched")
-                            } else {
-                                StatusBanner::err("Failed to get URL")
-                            }
-                        }
-                        Err(e) => {
-                            ui.eprintln(&format!("{RED}{e}{RESET}"));
-                            StatusBanner::err("Failed to get URL")
-                        }
-                    });
-                    ui.wait_for_key("Press any key to go back...");
+                WorkspaceAction::OpenUrl => last_status = Some(self.handle_open_url(ui)),
+                WorkspaceAction::OpenIde => {
+                    self.stop_tunnels_for_exclusive_ssh(ui);
+                    last_status = Some(self.handle_open_ide(ui));
+                }
+                WorkspaceAction::Tunnels => {
+                    let mut tunnels =
+                        TunnelsMenu::new(&self.session.name, &mut self.tunnel_manager, self.runner);
+                    if tunnels.run(ui)? == MenuNav::Exit {
+                        return Ok(MenuNav::Exit);
+                    }
                 }
                 WorkspaceAction::Exec => last_status = Some(self.handle_exec(ui)),
                 WorkspaceAction::RestartKernel => {
@@ -682,6 +961,7 @@ impl MenuScreen for WorkspaceMenu<'_> {
                     ui.wait_for_key("Press any key to go back...");
                 }
                 WorkspaceAction::StopSession => {
+                    self.stop_tunnels_for_exclusive_ssh(ui);
                     let (stopped, banner) = self.handle_stop(ui);
                     if stopped {
                         return Ok(MenuNav::Back);
@@ -708,6 +988,7 @@ mod tests {
         AppError, AppResult, CommandOutput, MenuSelection, MenuSpec, NewSessionConfig, ReadOutcome,
         RemoteEntry, SessionInfo, StatusBanner, StatusLevel, TokenInfo,
     };
+    use crate::infra::ide::IdeKind;
     use crate::ports::{
         ColabGateway, CommandRunner, LogStreamService, RemoteFileBrowser, SyncService, TerminalUi,
         TransferService,
@@ -717,6 +998,7 @@ mod tests {
         exec_res: AppResult<i32>,
         restart_res: AppResult<i32>,
         stop_res: AppResult<i32>,
+        url_res: AppResult<CommandOutput>,
     }
 
     impl Default for MockGateway {
@@ -725,6 +1007,11 @@ mod tests {
                 exec_res: Ok(0),
                 restart_res: Ok(0),
                 stop_res: Ok(0),
+                url_res: Ok(CommandOutput {
+                    status_code: 0,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                }),
             }
         }
     }
@@ -762,11 +1049,7 @@ mod tests {
             })
         }
         fn url(&self, _s: &str) -> AppResult<CommandOutput> {
-            Ok(CommandOutput {
-                status_code: 0,
-                stdout: String::new(),
-                stderr: String::new(),
-            })
+            self.url_res.clone()
         }
         fn exec(&self, _s: Option<&str>, _c: &str, _t: Option<u64>) -> AppResult<i32> {
             self.exec_res.clone()
@@ -805,9 +1088,12 @@ mod tests {
         }
     }
 
+    type RecordedCall = (String, Vec<String>, Option<String>);
+
     struct MockServices {
         list_logs_res: AppResult<Vec<String>>,
         last_stream_log: Mutex<Option<String>>,
+        capture_calls: Mutex<Vec<RecordedCall>>,
     }
 
     impl Default for MockServices {
@@ -815,6 +1101,7 @@ mod tests {
             Self {
                 list_logs_res: Ok(Vec::new()),
                 last_stream_log: Mutex::new(None),
+                capture_calls: Mutex::new(Vec::new()),
             }
         }
     }
@@ -884,7 +1171,12 @@ mod tests {
         }
     }
     impl CommandRunner for MockServices {
-        fn run_capture(&self, _p: &str, _a: &[&str], _s: Option<&str>) -> AppResult<CommandOutput> {
+        fn run_capture(&self, p: &str, a: &[&str], s: Option<&str>) -> AppResult<CommandOutput> {
+            self.capture_calls.lock().unwrap().push((
+                p.to_string(),
+                a.iter().map(|arg| (*arg).to_string()).collect(),
+                s.map(ToString::to_string),
+            ));
             Ok(CommandOutput {
                 status_code: 0,
                 stdout: String::new(),
@@ -1017,6 +1309,7 @@ mod tests {
             exec_res: Ok(42),
             restart_res: Err(AppError::Gateway("kernel unreachable".to_string())),
             stop_res: Err(AppError::Gateway("api 503".to_string())),
+            ..Default::default()
         };
         let svc = MockServices::default();
         let mut ws = WorkspaceMenu::new(test_session(), &gw, &svc, &svc, &svc, &svc, &svc);
@@ -1042,5 +1335,91 @@ mod tests {
         let (stopped_ok, _) = ws_ok.handle_stop(&mut ui_ok);
         assert!(stopped_ok);
         assert!(ws_ok.session_was_stopped());
+    }
+
+    #[test]
+    fn handle_open_url_opens_browser_and_copies_when_url_present() {
+        let gw = MockGateway {
+            url_res: Ok(CommandOutput {
+                status_code: 0,
+                stdout: "https://colab.research.google.com/drive/xyz123\n".to_string(),
+                stderr: String::new(),
+            }),
+            ..Default::default()
+        };
+        let svc = MockServices::default();
+        let ws = WorkspaceMenu::new(test_session(), &gw, &svc, &svc, &svc, &svc, &svc);
+        let mut ui = MockUi::new(vec![], vec![]);
+
+        let banner = ws.handle_open_url(&mut ui);
+        assert_eq!(banner.level, StatusLevel::Ok);
+
+        let calls = svc.capture_calls.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(
+            calls[0].2.as_deref(),
+            Some("https://colab.research.google.com/drive/xyz123")
+        );
+        assert!(calls[1]
+            .1
+            .iter()
+            .any(|arg| arg == "https://colab.research.google.com/drive/xyz123"));
+    }
+
+    #[test]
+    fn handle_open_ide_with_launches_selected_ide_and_defaults_remote_dir() {
+        let gw = MockGateway::default();
+        let svc = MockServices::default();
+        let ws = WorkspaceMenu::new(test_session(), &gw, &svc, &svc, &svc, &svc, &svc);
+
+        struct IdeMockUi {
+            inner: MockUi,
+            selection: MenuSelection,
+        }
+        impl TerminalUi for IdeMockUi {
+            fn clear_screen(&mut self) {}
+            fn draw_box_header(&mut self, _t: &str) {}
+            fn draw_inner_divider(&mut self) {}
+            fn draw_menu_separator(&mut self, _s: Option<&StatusBanner>) {}
+            fn show_loading(&mut self, _m: &str) {}
+            fn clear_loading(&mut self) {}
+            fn println(&mut self, t: &str) {
+                self.inner.println(t);
+            }
+            fn eprintln(&mut self, _t: &str) {}
+            fn read_line(&mut self, p: &str, c: bool) -> ReadOutcome {
+                self.inner.read_line(p, c)
+            }
+            fn select_menu(&mut self, _spec: &MenuSpec) -> MenuSelection {
+                self.selection
+            }
+            fn confirm(&mut self, p: &str, d: bool) -> Option<bool> {
+                self.inner.confirm(p, d)
+            }
+            fn wait_for_key(&mut self, _h: &str) {}
+        }
+
+        // Index 0 = group header, Index 1 = first detected IDE
+        let tmp_home = tempfile::tempdir().unwrap();
+        let mut ui = IdeMockUi {
+            inner: MockUi::new(vec![""], vec![]),
+            selection: MenuSelection::Selected(1),
+        };
+        let detected = vec![(IdeKind::Cursor, "/usr/bin/cursor".to_string())];
+        let banner = ws.handle_open_ide_with(&mut ui, &detected, Some(tmp_home.path()));
+        assert_eq!(banner.level, StatusLevel::Ok);
+
+        let ssh_cfg = std::fs::read_to_string(tmp_home.path().join(".ssh").join("config")).unwrap();
+        assert!(ssh_cfg.contains("Host colab-s1"));
+
+        let calls = svc.capture_calls.lock().unwrap();
+        let ide_call = calls
+            .iter()
+            .find(|(prog, _, _)| prog == "/usr/bin/cursor")
+            .expect("expected cursor launch");
+        assert_eq!(
+            ide_call.1,
+            vec!["--remote", "ssh-remote+colab-s1", "/content"]
+        );
     }
 }

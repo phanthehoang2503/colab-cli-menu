@@ -14,6 +14,9 @@
   - **Google Drive Mount** helper.
 - **Remote File Browser**: Browse `/content` (or any path), preview files, download, upload, and delete with confirmation.
 - **Live Log Streaming**: Auto-detect remote logs and tail them live (with optional local save).
+- **1-Click IDE Remote-SSH (`v`)**: Automatically write/update managed `~/.ssh/config` host blocks for **VS Code**, **Cursor**, or **Windsurf** (including Windows-host SSH config sync when running inside WSL), clear `429` locks, and attach straight to `/content/...`.
+- **Web UI Tunnel Manager (`p`)**: Toggle local `ssh -L` port forwards for **TensorBoard (`6006`)**, **JupyterLab (`8888`)**, **Gradio (`7860`)**, **ComfyUI (`8188`)**, **MLflow (`5000`)**, or custom ports over a single `ssh -N` session.
+- **Direct Browser Open & Clipboard (`8`)**: Automatically open session URLs in your default browser and copy them to clipboard.
 - **Cross-Platform Support**: Runs natively on **Linux**, **Windows**, and **WSL** with platform-appropriate path handling, OpenSSH settings, and `ControlMaster` behavior.
 
 ## Cross-Platform & SSH Behavior
