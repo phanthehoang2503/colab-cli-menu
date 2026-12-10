@@ -1,49 +1,8 @@
 use std::sync::Arc;
 
-use crate::domain::{AppError, AppResult, CommandOutput, RemoteEntry};
-use crate::infra::sync::shell_single_quote;
+use crate::domain::{AppResult, RemoteEntry};
+use crate::infra::ssh::{shell_single_quote, SshTransport};
 use crate::ports::{ColabGateway, CommandRunner, RemoteFileBrowser};
-
-fn is_ssh_session_conflict(message: &str) -> bool {
-    message.contains("429") || message.contains("Already-active SSH session")
-}
-
-/// Runs `ssh` via `CommandRunner::run_capture`, recovering from transient Colab HTTP 429
-/// session-slot conflicts by issuing a best-effort `ssh -O exit root@colab-runtime` once
-/// and retrying up to two times with short backoff.
-pub(crate) fn run_ssh_capture_with_retry(
-    runner: &dyn CommandRunner,
-    args: &[String],
-) -> AppResult<CommandOutput> {
-    const BACKOFF_MS: [u64; 2] = [500, 1000];
-    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    let mut did_mux_exit = false;
-    let mut backoffs = BACKOFF_MS.iter().copied();
-
-    loop {
-        let output = runner.run_capture("ssh", &arg_refs, None)?;
-        if output.success() {
-            return Ok(output);
-        }
-
-        let combined = output.combined_output();
-        if is_ssh_session_conflict(&combined) {
-            if let Some(delay_ms) = backoffs.next() {
-                if !did_mux_exit {
-                    let _ = runner.run_capture("ssh", &["-O", "exit", "root@colab-runtime"], None);
-                    did_mux_exit = true;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
-                continue;
-            }
-        }
-
-        return Err(AppError::CommandFailed {
-            code: output.status_code,
-            message: combined,
-        });
-    }
-}
 
 pub struct DefaultRemoteFileBrowser {
     runner: Arc<dyn CommandRunner>,
@@ -55,26 +14,8 @@ impl DefaultRemoteFileBrowser {
         Self { runner, gateway }
     }
 
-    fn build_proxy_command(&self, session: &str) -> String {
-        format!("{} ssh --proxy-mode -s {session}", self.gateway.colab_bin())
-    }
-
-    fn build_ssh_base_args(&self, session: &str) -> Vec<String> {
-        vec![
-            "-o".to_string(),
-            format!("ProxyCommand={}", self.build_proxy_command(session)),
-            "-o".to_string(),
-            "ControlMaster=no".to_string(),
-            "-o".to_string(),
-            "ControlPath=none".to_string(),
-            "-o".to_string(),
-            "StrictHostKeyChecking=no".to_string(),
-            "-o".to_string(),
-            "UserKnownHostsFile=/dev/null".to_string(),
-            "-o".to_string(),
-            "LogLevel=ERROR".to_string(),
-            "root@colab".to_string(),
-        ]
+    fn ssh_transport(&self) -> SshTransport {
+        SshTransport::new(self.gateway.colab_bin())
     }
 
     /// Builds the remote shell command to list directory entries using `python3` and `os.scandir`.
@@ -159,18 +100,18 @@ impl DefaultRemoteFileBrowser {
 
 impl RemoteFileBrowser for DefaultRemoteFileBrowser {
     fn list_entries(&self, session: &str, remote_dir: &str) -> AppResult<Vec<RemoteEntry>> {
-        let mut args = self.build_ssh_base_args(session);
-        args.push(Self::build_list_command(remote_dir));
-
-        let output = run_ssh_capture_with_retry(self.runner.as_ref(), &args)?;
+        let cmd = Self::build_list_command(remote_dir);
+        let output =
+            self.ssh_transport()
+                .run_capture_with_retry(self.runner.as_ref(), session, &cmd)?;
         Ok(Self::parse_entries(&output.stdout))
     }
 
     fn preview_file(&self, session: &str, remote_file: &str, lines: usize) -> AppResult<String> {
-        let mut args = self.build_ssh_base_args(session);
-        args.push(Self::build_preview_command(remote_file, lines));
-
-        let output = run_ssh_capture_with_retry(self.runner.as_ref(), &args)?;
+        let cmd = Self::build_preview_command(remote_file, lines);
+        let output =
+            self.ssh_transport()
+                .run_capture_with_retry(self.runner.as_ref(), session, &cmd)?;
         Ok(output.stdout)
     }
 }
@@ -318,7 +259,7 @@ D\t0\tAlpha Folder
     }
 
     #[test]
-    fn build_ssh_base_args_disables_control_master() {
+    fn ssh_transport_uses_gateway_colab_bin() {
         let runner = Arc::new(SequenceRunner::new(Vec::new()));
         let gw = Arc::new(ColabCliGateway::with_binaries(
             runner.clone(),
@@ -326,32 +267,38 @@ D\t0\tAlpha Folder
             "python3",
         ));
         let browser = DefaultRemoteFileBrowser::new(runner, gw);
-        let args = browser.build_ssh_base_args("s1");
+        let args = browser.ssh_transport().base_args("s1");
 
-        assert!(args.windows(2).any(|w| w == ["-o", "ControlMaster=no"]));
-        assert!(args.windows(2).any(|w| w == ["-o", "ControlPath=none"]));
+        assert!(args
+            .iter()
+            .any(|a| a == "ProxyCommand=/usr/local/bin/colab ssh --proxy-mode -s s1"));
         assert_eq!(args.last().map(String::as_str), Some("root@colab"));
     }
 
     #[test]
     fn list_entries_recovers_from_429_with_mux_exit_and_retry() {
-        let runner = Arc::new(SequenceRunner::new(vec![
-            CommandOutput {
-                status_code: 255,
-                stdout: String::new(),
-                stderr: "HTTP 429: Already-active SSH session".to_string(),
-            },
-            CommandOutput {
-                status_code: 255,
-                stdout: String::new(),
-                stderr: "No such file or directory".to_string(),
-            },
-            CommandOutput {
-                status_code: 0,
-                stdout: "F\t12\ttrain.py\n".to_string(),
-                stderr: String::new(),
-            },
-        ]));
+        let mux_gone = CommandOutput {
+            status_code: 255,
+            stdout: String::new(),
+            stderr: "No such file or directory".to_string(),
+        };
+        let err_429 = CommandOutput {
+            status_code: 255,
+            stdout: String::new(),
+            stderr: "HTTP 429: Already-active SSH session".to_string(),
+        };
+        let ok_out = CommandOutput {
+            status_code: 0,
+            stdout: "F\t12\ttrain.py\n".to_string(),
+            stderr: String::new(),
+        };
+
+        #[cfg(unix)]
+        let outputs = vec![err_429, mux_gone.clone(), mux_gone, ok_out];
+        #[cfg(windows)]
+        let outputs = vec![err_429, mux_gone, ok_out];
+
+        let runner = Arc::new(SequenceRunner::new(outputs));
         let gw = Arc::new(ColabCliGateway::with_binaries(
             runner.clone(),
             "/usr/local/bin/colab",
@@ -370,10 +317,21 @@ D\t0\tAlpha Folder
         );
 
         let calls = runner.calls.lock().unwrap();
-        assert_eq!(calls.len(), 3);
-        assert_eq!(calls[0].0, "ssh");
-        assert_eq!(calls[1].1, vec!["-O", "exit", "root@colab-runtime"]);
-        assert_eq!(calls[2].0, "ssh");
+        #[cfg(unix)]
+        {
+            assert_eq!(calls.len(), 4);
+            assert_eq!(calls[0].0, "ssh");
+            assert!(calls[1].1.iter().any(|a| a.starts_with("ControlPath=")));
+            assert_eq!(calls[2].1, vec!["-O", "exit", "root@colab-runtime"]);
+            assert_eq!(calls[3].0, "ssh");
+        }
+        #[cfg(windows)]
+        {
+            assert_eq!(calls.len(), 3);
+            assert_eq!(calls[0].0, "ssh");
+            assert_eq!(calls[1].1, vec!["-O", "exit", "root@colab-runtime"]);
+            assert_eq!(calls[2].0, "ssh");
+        }
     }
 
     #[test]
@@ -383,16 +341,18 @@ D\t0\tAlpha Folder
             stdout: String::new(),
             stderr: "429 Too Many Requests".to_string(),
         };
-        let runner = Arc::new(SequenceRunner::new(vec![
-            err_out(),
-            CommandOutput {
-                status_code: 0,
-                stdout: String::new(),
-                stderr: String::new(),
-            },
-            err_out(),
-            err_out(),
-        ]));
+        let mux_gone = || CommandOutput {
+            status_code: 255,
+            stdout: String::new(),
+            stderr: "No such file or directory".to_string(),
+        };
+
+        #[cfg(unix)]
+        let outputs = vec![err_out(), mux_gone(), mux_gone(), err_out(), err_out()];
+        #[cfg(windows)]
+        let outputs = vec![err_out(), mux_gone(), err_out(), err_out()];
+
+        let runner = Arc::new(SequenceRunner::new(outputs));
         let gw = Arc::new(ColabCliGateway::with_binaries(
             runner.clone(),
             "/usr/local/bin/colab",
@@ -406,8 +366,17 @@ D\t0\tAlpha Folder
         assert!(matches!(err, AppError::CommandFailed { code: 255, .. }));
 
         let calls = runner.calls.lock().unwrap();
-        assert_eq!(calls.len(), 4);
-        assert_eq!(calls[1].1, vec!["-O", "exit", "root@colab-runtime"]);
-        assert_ne!(calls[2].1, vec!["-O", "exit", "root@colab-runtime"]);
+        #[cfg(unix)]
+        {
+            assert_eq!(calls.len(), 5);
+            assert_eq!(calls[2].1, vec!["-O", "exit", "root@colab-runtime"]);
+            assert_ne!(calls[3].1, vec!["-O", "exit", "root@colab-runtime"]);
+        }
+        #[cfg(windows)]
+        {
+            assert_eq!(calls.len(), 4);
+            assert_eq!(calls[1].1, vec!["-O", "exit", "root@colab-runtime"]);
+            assert_ne!(calls[2].1, vec!["-O", "exit", "root@colab-runtime"]);
+        }
     }
 }

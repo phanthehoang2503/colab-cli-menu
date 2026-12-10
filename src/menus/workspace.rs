@@ -11,6 +11,7 @@ use crate::ports::{
 };
 use crate::ui::colors::{BOLD, CYAN, GREEN, MAGENTA, RED, RESET, YELLOW};
 
+#[derive(Clone, Copy)]
 enum WorkspaceAction {
     Rsync,
     AutoSync,
@@ -43,6 +44,8 @@ pub struct WorkspaceMenu<'a> {
     log_stream: &'a dyn LogStreamService,
     remote_fs: &'a dyn RemoteFileBrowser,
     runner: &'a dyn CommandRunner,
+    last_sync_paths: Option<(PathBuf, String)>,
+    stopped: bool,
 }
 
 impl<'a> WorkspaceMenu<'a> {
@@ -63,16 +66,31 @@ impl<'a> WorkspaceMenu<'a> {
             log_stream,
             remote_fs,
             runner,
+            last_sync_paths: None,
+            stopped: false,
         }
     }
 
+    pub fn session_was_stopped(&self) -> bool {
+        self.stopped
+    }
+
     fn prompt_sync_paths(
-        &self,
+        &mut self,
         ui: &mut dyn TerminalUi,
-        src_prompt: &str,
+        src_label: &str,
         cancel_msg: &str,
     ) -> Result<(PathBuf, String), StatusBanner> {
-        let raw_src = match prompt_input(ui, src_prompt, true, true) {
+        let (default_src_display, prev_pair) = match &self.last_sync_paths {
+            Some((prev_src, prev_dest)) => (
+                prev_src.to_string_lossy().into_owned(),
+                Some((prev_src.clone(), prev_dest.clone())),
+            ),
+            None => (".".to_string(), None),
+        };
+        let src_prompt = format!("{src_label} [default: {default_src_display}, q: cancel]: ");
+
+        let raw_src = match prompt_input(ui, &src_prompt, true, true) {
             PromptValue::Value(v) => v,
             PromptValue::Cancelled | PromptValue::Eof => {
                 return Err(StatusBanner::warn(cancel_msg));
@@ -81,7 +99,7 @@ impl<'a> WorkspaceMenu<'a> {
 
         let mut src_dir = self.runner.normalize_local_path(&raw_src);
         if src_dir.is_empty() {
-            src_dir = ".".to_string();
+            src_dir = default_src_display;
         }
 
         let src_path = Path::new(&src_dir);
@@ -93,12 +111,17 @@ impl<'a> WorkspaceMenu<'a> {
         }
 
         let abs_src = std::fs::canonicalize(src_path).unwrap_or_else(|_| src_path.to_path_buf());
-        let folder_name = abs_src
-            .file_name()
-            .and_then(|n| n.to_str())
-            .filter(|n| !n.is_empty())
-            .unwrap_or("workspace");
-        let default_rdest = format!("/content/{folder_name}");
+        let default_rdest = match prev_pair {
+            Some((ref prev_src, ref prev_dest)) if abs_src == *prev_src => prev_dest.clone(),
+            _ => {
+                let folder_name = abs_src
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .filter(|n| !n.is_empty())
+                    .unwrap_or("workspace");
+                format!("/content/{folder_name}")
+            }
+        };
 
         let rdest = match prompt_input(
             ui,
@@ -113,19 +136,17 @@ impl<'a> WorkspaceMenu<'a> {
             }
         };
 
+        self.last_sync_paths = Some((abs_src.clone(), rdest.clone()));
         Ok((abs_src, rdest))
     }
 
-    fn handle_rsync(&self, ui: &mut dyn TerminalUi) -> StatusBanner {
+    fn handle_rsync(&mut self, ui: &mut dyn TerminalUi) -> StatusBanner {
         ui.println(&format!("\n{CYAN}{BOLD}=== RSYNC CODE SYNC ==={RESET}\n"));
-        let (abs_src, rdest) = match self.prompt_sync_paths(
-            ui,
-            "Local source directory [default: ., q: cancel]: ",
-            "Sync cancelled",
-        ) {
-            Ok(paths) => paths,
-            Err(banner) => return banner,
-        };
+        let (abs_src, rdest) =
+            match self.prompt_sync_paths(ui, "Local source directory", "Sync cancelled") {
+                Ok(paths) => paths,
+                Err(banner) => return banner,
+            };
 
         match self
             .sync
@@ -136,18 +157,15 @@ impl<'a> WorkspaceMenu<'a> {
         }
     }
 
-    fn handle_auto_sync(&self, ui: &mut dyn TerminalUi) -> StatusBanner {
+    fn handle_auto_sync(&mut self, ui: &mut dyn TerminalUi) -> StatusBanner {
         ui.println(&format!(
             "\n{CYAN}{BOLD}=== AUTO-SYNC ON FILE SAVE ==={RESET}\n"
         ));
-        let (abs_src, rdest) = match self.prompt_sync_paths(
-            ui,
-            "Directory to watch [default: ., q: cancel]: ",
-            "Auto-sync cancelled",
-        ) {
-            Ok(paths) => paths,
-            Err(banner) => return banner,
-        };
+        let (abs_src, rdest) =
+            match self.prompt_sync_paths(ui, "Directory to watch", "Auto-sync cancelled") {
+                Ok(paths) => paths,
+                Err(banner) => return banner,
+            };
 
         match self
             .sync
@@ -158,18 +176,15 @@ impl<'a> WorkspaceMenu<'a> {
         }
     }
 
-    fn handle_zip_upload(&self, ui: &mut dyn TerminalUi) -> StatusBanner {
+    fn handle_zip_upload(&mut self, ui: &mut dyn TerminalUi) -> StatusBanner {
         ui.println(&format!(
             "\n{CYAN}{BOLD}=== PACK ZIP & UPLOAD TO COLAB ==={RESET}\n"
         ));
-        let (abs_src, rdest) = match self.prompt_sync_paths(
-            ui,
-            "Local source directory [default: ., q: cancel]: ",
-            "Zip upload cancelled",
-        ) {
-            Ok(paths) => paths,
-            Err(banner) => return banner,
-        };
+        let (abs_src, rdest) =
+            match self.prompt_sync_paths(ui, "Local source directory", "Zip upload cancelled") {
+                Ok(paths) => paths,
+                Err(banner) => return banner,
+            };
 
         match self
             .transfer
@@ -249,7 +264,11 @@ impl<'a> WorkspaceMenu<'a> {
 
         let banner = match self.gateway.exec(Some(&self.session.name), &cmd, None) {
             Ok(0) => StatusBanner::ok("Execution complete"),
-            _ => StatusBanner::err("Execution failed"),
+            Ok(code) => StatusBanner::err(format!("Execution failed (exit code {code})")),
+            Err(e) => {
+                ui.eprintln(&format!("{RED}{e}{RESET}"));
+                StatusBanner::err(format!("Execution failed: {e}"))
+            }
         };
         ui.wait_for_key("Press any key to go back...");
         banner
@@ -340,11 +359,15 @@ impl<'a> WorkspaceMenu<'a> {
     fn handle_stream_log(&self, ui: &mut dyn TerminalUi) -> StatusBanner {
         ui.println(&format!("\n{CYAN}{BOLD}=== STREAM SERVER LOG ==={RESET}\n"));
         ui.show_loading("Scanning log files on server...");
-        let detected = self
-            .log_stream
-            .list_remote_logs(&self.session.name)
-            .unwrap_or_default();
+        let scan_res = self.log_stream.list_remote_logs(&self.session.name);
         ui.clear_loading();
+        let detected = match scan_res {
+            Ok(logs) => logs,
+            Err(e) => {
+                ui.println(&format!("{YELLOW}Could not scan remote logs: {e}{RESET}"));
+                Vec::new()
+            }
+        };
 
         let remote_log = match self.pick_remote_log(ui, &detected) {
             Some(path) => path,
@@ -406,28 +429,50 @@ impl<'a> WorkspaceMenu<'a> {
                 ui.clear_loading();
                 match res {
                     Ok(0) => StatusBanner::ok("Kernel restarted"),
-                    _ => StatusBanner::err("Failed to restart Kernel"),
+                    Ok(code) => {
+                        StatusBanner::err(format!("Failed to restart Kernel (exit code {code})"))
+                    }
+                    Err(e) => {
+                        ui.eprintln(&format!("{RED}{e}{RESET}"));
+                        StatusBanner::err(format!("Failed to restart Kernel: {e}"))
+                    }
                 }
             }
             _ => StatusBanner::warn("Kernel restart cancelled"),
         }
     }
 
-    fn handle_stop(&self, ui: &mut dyn TerminalUi) -> (bool, StatusBanner) {
+    fn handle_stop(&mut self, ui: &mut dyn TerminalUi) -> (bool, StatusBanner) {
         ui.println("");
         match ui.confirm(
             &format!("Confirm stopping session '{}'?", self.session.name),
             false,
         ) {
             Some(true) => match self.gateway.stop_session(&self.session.name) {
-                Ok(0) => (
-                    true,
-                    StatusBanner::ok(format!("Stopped session {}", self.session.name)),
-                ),
-                _ => (
+                Ok(0) => {
+                    self.stopped = true;
+                    (
+                        true,
+                        StatusBanner::ok(format!("Stopped session {}", self.session.name)),
+                    )
+                }
+                Ok(code) => (
                     false,
-                    StatusBanner::err(format!("Failed to stop session {}", self.session.name)),
+                    StatusBanner::err(format!(
+                        "Failed to stop session {} (exit code {code})",
+                        self.session.name
+                    )),
                 ),
+                Err(e) => {
+                    ui.eprintln(&format!("{RED}{e}{RESET}"));
+                    (
+                        false,
+                        StatusBanner::err(format!(
+                            "Failed to stop session {}: {e}",
+                            self.session.name
+                        )),
+                    )
+                }
             },
             _ => (false, StatusBanner::warn("Session stop cancelled")),
         }
@@ -437,6 +482,7 @@ impl<'a> WorkspaceMenu<'a> {
 impl MenuScreen for WorkspaceMenu<'_> {
     fn run(&mut self, ui: &mut dyn TerminalUi) -> AppResult<MenuNav> {
         let mut last_status: Option<StatusBanner> = None;
+        let mut last_selected: Option<usize> = None;
 
         loop {
             ui.clear_screen();
@@ -522,14 +568,18 @@ impl MenuScreen for WorkspaceMenu<'_> {
                     self.session.accelerator, self.session.machine_shape
                 ))
                 .banner(last_status.take())
+                .initial_selection(last_selected)
                 .columns(2)
                 .items(items);
 
             let action = match ui.select_menu(&spec) {
-                MenuSelection::Selected(idx) => match actions.get(idx).and_then(|a| a.as_ref()) {
-                    Some(act) => act,
-                    None => continue,
-                },
+                MenuSelection::Selected(idx) => {
+                    last_selected = Some(idx);
+                    match actions.get(idx).and_then(|a| *a) {
+                        Some(act) => act,
+                        None => continue,
+                    }
+                }
                 MenuSelection::Shortcut('m' | 'M') => return Ok(MenuNav::MainMenu),
                 MenuSelection::Back | MenuSelection::Eof => return Ok(MenuNav::Back),
                 MenuSelection::Interrupted => {
@@ -643,5 +693,354 @@ impl MenuScreen for WorkspaceMenu<'_> {
                 WorkspaceAction::Back => return Ok(MenuNav::Back),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::collections::VecDeque;
+    use std::path::Path;
+    use std::sync::Mutex;
+
+    use super::WorkspaceMenu;
+    use crate::domain::{
+        AppError, AppResult, CommandOutput, MenuSelection, MenuSpec, NewSessionConfig, ReadOutcome,
+        RemoteEntry, SessionInfo, StatusBanner, StatusLevel, TokenInfo,
+    };
+    use crate::ports::{
+        ColabGateway, CommandRunner, LogStreamService, RemoteFileBrowser, SyncService, TerminalUi,
+        TransferService,
+    };
+
+    struct MockGateway {
+        exec_res: AppResult<i32>,
+        restart_res: AppResult<i32>,
+        stop_res: AppResult<i32>,
+    }
+
+    impl Default for MockGateway {
+        fn default() -> Self {
+            Self {
+                exec_res: Ok(0),
+                restart_res: Ok(0),
+                stop_res: Ok(0),
+            }
+        }
+    }
+
+    impl ColabGateway for MockGateway {
+        fn colab_bin(&self) -> &str {
+            "colab"
+        }
+        fn get_active_sessions(&self) -> AppResult<Vec<SessionInfo>> {
+            Ok(Vec::new())
+        }
+        fn fetch_token_info(&self) -> AppResult<TokenInfo> {
+            Ok(TokenInfo::default())
+        }
+        fn delete_saved_token(&self) -> AppResult<()> {
+            Ok(())
+        }
+        fn list_sessions_interactive(&self) -> AppResult<i32> {
+            Ok(0)
+        }
+        fn new_session(&self, _c: &NewSessionConfig) -> AppResult<i32> {
+            Ok(0)
+        }
+        fn stop_session(&self, _s: &str) -> AppResult<i32> {
+            self.stop_res.clone()
+        }
+        fn restart_kernel(&self, _s: &str) -> AppResult<i32> {
+            self.restart_res.clone()
+        }
+        fn status(&self, _s: &str) -> AppResult<CommandOutput> {
+            Ok(CommandOutput {
+                status_code: 0,
+                stdout: String::new(),
+                stderr: String::new(),
+            })
+        }
+        fn url(&self, _s: &str) -> AppResult<CommandOutput> {
+            Ok(CommandOutput {
+                status_code: 0,
+                stdout: String::new(),
+                stderr: String::new(),
+            })
+        }
+        fn exec(&self, _s: Option<&str>, _c: &str, _t: Option<u64>) -> AppResult<i32> {
+            self.exec_res.clone()
+        }
+        fn ls(&self, _s: &str, _r: &str) -> AppResult<CommandOutput> {
+            Ok(CommandOutput {
+                status_code: 0,
+                stdout: String::new(),
+                stderr: String::new(),
+            })
+        }
+        fn upload(&self, _s: Option<&str>, _l: &Path, _r: &str, _q: bool) -> AppResult<i32> {
+            Ok(0)
+        }
+        fn download(&self, _s: &str, _r: &str, _l: &Path) -> AppResult<i32> {
+            Ok(0)
+        }
+        fn rm(&self, _s: &str, _r: &str) -> AppResult<i32> {
+            Ok(0)
+        }
+        fn drivemount(&self, _s: &str, _m: &str) -> AppResult<i32> {
+            Ok(0)
+        }
+        fn ssh(&self, _s: &str) -> AppResult<i32> {
+            Ok(0)
+        }
+        fn repl(&self, _s: &str) -> AppResult<i32> {
+            Ok(0)
+        }
+        fn usage(&self) -> AppResult<CommandOutput> {
+            Ok(CommandOutput {
+                status_code: 0,
+                stdout: String::new(),
+                stderr: String::new(),
+            })
+        }
+    }
+
+    struct MockServices {
+        list_logs_res: AppResult<Vec<String>>,
+        last_stream_log: Mutex<Option<String>>,
+    }
+
+    impl Default for MockServices {
+        fn default() -> Self {
+            Self {
+                list_logs_res: Ok(Vec::new()),
+                last_stream_log: Mutex::new(None),
+            }
+        }
+    }
+
+    impl TransferService for MockServices {
+        fn upload_file_smart(
+            &self,
+            _s: Option<&str>,
+            _l: &Path,
+            _r: &str,
+            _ui: &mut dyn TerminalUi,
+        ) -> AppResult<()> {
+            Ok(())
+        }
+        fn pack_and_upload_zip(
+            &self,
+            _s: &str,
+            _l: &Path,
+            _r: &str,
+            _ui: &mut dyn TerminalUi,
+        ) -> AppResult<()> {
+            Ok(())
+        }
+    }
+    impl SyncService for MockServices {
+        fn rsync_sync_folder(
+            &self,
+            _s: &str,
+            _l: &Path,
+            _r: &str,
+            _ui: &mut dyn TerminalUi,
+        ) -> AppResult<()> {
+            Ok(())
+        }
+        fn auto_sync_watcher(
+            &self,
+            _s: &str,
+            _l: &Path,
+            _r: &str,
+            _ui: &mut dyn TerminalUi,
+        ) -> AppResult<()> {
+            Ok(())
+        }
+    }
+    impl LogStreamService for MockServices {
+        fn list_remote_logs(&self, _s: &str) -> AppResult<Vec<String>> {
+            self.list_logs_res.clone()
+        }
+        fn stream_remote_log(
+            &self,
+            _s: &str,
+            remote_log: &str,
+            _l: Option<&Path>,
+            _t: usize,
+            _ui: &mut dyn TerminalUi,
+        ) -> AppResult<()> {
+            *self.last_stream_log.lock().unwrap() = Some(remote_log.to_string());
+            Ok(())
+        }
+    }
+    impl RemoteFileBrowser for MockServices {
+        fn list_entries(&self, _s: &str, _d: &str) -> AppResult<Vec<RemoteEntry>> {
+            Ok(Vec::new())
+        }
+        fn preview_file(&self, _s: &str, _f: &str, _l: usize) -> AppResult<String> {
+            Ok(String::new())
+        }
+    }
+    impl CommandRunner for MockServices {
+        fn run_capture(&self, _p: &str, _a: &[&str], _s: Option<&str>) -> AppResult<CommandOutput> {
+            Ok(CommandOutput {
+                status_code: 0,
+                stdout: String::new(),
+                stderr: String::new(),
+            })
+        }
+        fn run_interactive(&self, _p: &str, _a: &[&str]) -> AppResult<i32> {
+            Ok(0)
+        }
+        fn run_streaming(&self, _p: &str, _a: &[&str], _s: Option<&str>) -> AppResult<i32> {
+            Ok(0)
+        }
+        fn normalize_local_path(&self, raw: &str) -> String {
+            raw.trim().to_string()
+        }
+    }
+
+    struct MockUi {
+        lines: RefCell<VecDeque<ReadOutcome>>,
+        confirms: RefCell<VecDeque<Option<bool>>>,
+        printed: RefCell<Vec<String>>,
+        prompts: RefCell<Vec<String>>,
+    }
+
+    impl MockUi {
+        fn new(lines: Vec<&str>, confirms: Vec<Option<bool>>) -> Self {
+            Self {
+                lines: RefCell::new(
+                    lines
+                        .into_iter()
+                        .map(|s| ReadOutcome::Line(s.to_string()))
+                        .collect(),
+                ),
+                confirms: RefCell::new(confirms.into()),
+                printed: RefCell::new(Vec::new()),
+                prompts: RefCell::new(Vec::new()),
+            }
+        }
+    }
+
+    impl TerminalUi for MockUi {
+        fn clear_screen(&mut self) {}
+        fn draw_box_header(&mut self, _title: &str) {}
+        fn draw_inner_divider(&mut self) {}
+        fn draw_menu_separator(&mut self, _status: Option<&StatusBanner>) {}
+        fn show_loading(&mut self, _message: &str) {}
+        fn clear_loading(&mut self) {}
+        fn println(&mut self, text: &str) {
+            self.printed.borrow_mut().push(text.to_string());
+        }
+        fn eprintln(&mut self, _text: &str) {}
+        fn read_line(&mut self, prompt: &str, _path_completion: bool) -> ReadOutcome {
+            self.prompts.borrow_mut().push(prompt.to_string());
+            self.lines
+                .borrow_mut()
+                .pop_front()
+                .unwrap_or(ReadOutcome::Eof)
+        }
+        fn select_menu(&mut self, _spec: &MenuSpec) -> MenuSelection {
+            MenuSelection::Back
+        }
+        fn confirm(&mut self, _prompt: &str, _default: bool) -> Option<bool> {
+            self.confirms.borrow_mut().pop_front().unwrap_or(None)
+        }
+        fn wait_for_key(&mut self, _hint: &str) {}
+    }
+
+    fn test_session() -> SessionInfo {
+        SessionInfo {
+            name: "s1".to_string(),
+            accelerator: "T4".to_string(),
+            machine_shape: "STANDARD".to_string(),
+            endpoint: "ep".to_string(),
+        }
+    }
+
+    #[test]
+    fn prompt_sync_paths_remembers_and_reuses_previous_dirs_on_enter() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir_str = dir.path().to_string_lossy().into_owned();
+        let canonical_dir = std::fs::canonicalize(dir.path()).unwrap();
+
+        let gw = MockGateway::default();
+        let svc = MockServices::default();
+        let mut ws = WorkspaceMenu::new(test_session(), &gw, &svc, &svc, &svc, &svc, &svc);
+
+        let mut ui = MockUi::new(vec![&dir_str, "/content/custom_dest", "", ""], vec![]);
+
+        let first = ws
+            .prompt_sync_paths(&mut ui, "Local source directory", "Sync cancelled")
+            .expect("first sync paths");
+        assert_eq!(
+            first,
+            (canonical_dir.clone(), "/content/custom_dest".to_string())
+        );
+
+        let second = ws
+            .prompt_sync_paths(&mut ui, "Local source directory", "Sync cancelled")
+            .expect("reused sync paths");
+        assert_eq!(second, (canonical_dir, "/content/custom_dest".to_string()));
+
+        let prompts = ui.prompts.borrow();
+        assert!(prompts[2].contains(&format!("default: {}", first.0.display())));
+        assert!(prompts[3].contains("default: /content/custom_dest"));
+    }
+
+    #[test]
+    fn handle_stream_log_prints_yellow_warning_on_scan_error() {
+        let gw = MockGateway::default();
+        let svc = MockServices {
+            list_logs_res: Err(AppError::Gateway("ssh timeout".to_string())),
+            ..Default::default()
+        };
+        let ws = WorkspaceMenu::new(test_session(), &gw, &svc, &svc, &svc, &svc, &svc);
+        let mut ui = MockUi::new(vec!["/content/custom.log", ""], vec![]);
+
+        let banner = ws.handle_stream_log(&mut ui);
+        assert_eq!(banner.level, StatusLevel::Ok);
+        assert_eq!(
+            svc.last_stream_log.lock().unwrap().as_deref(),
+            Some("/content/custom.log")
+        );
+        let printed = ui.printed.borrow().join("\n");
+        assert!(printed.contains("Could not scan remote logs: ssh timeout"));
+    }
+
+    #[test]
+    fn concrete_errors_and_stopped_flag_are_surfaced() {
+        let gw = MockGateway {
+            exec_res: Ok(42),
+            restart_res: Err(AppError::Gateway("kernel unreachable".to_string())),
+            stop_res: Err(AppError::Gateway("api 503".to_string())),
+        };
+        let svc = MockServices::default();
+        let mut ws = WorkspaceMenu::new(test_session(), &gw, &svc, &svc, &svc, &svc, &svc);
+        let mut ui = MockUi::new(vec!["echo hi"], vec![Some(true), Some(true)]);
+
+        let exec_banner = ws.handle_exec(&mut ui);
+        assert_eq!(exec_banner.level, StatusLevel::Err);
+        assert!(exec_banner.message.contains("exit code 42"));
+
+        let restart_banner = ws.handle_restart_kernel(&mut ui);
+        assert_eq!(restart_banner.level, StatusLevel::Err);
+        assert!(restart_banner.message.contains("kernel unreachable"));
+
+        let (stopped, stop_banner) = ws.handle_stop(&mut ui);
+        assert!(!stopped);
+        assert!(!ws.session_was_stopped());
+        assert_eq!(stop_banner.level, StatusLevel::Err);
+        assert!(stop_banner.message.contains("api 503"));
+
+        let gw_ok = MockGateway::default();
+        let mut ws_ok = WorkspaceMenu::new(test_session(), &gw_ok, &svc, &svc, &svc, &svc, &svc);
+        let mut ui_ok = MockUi::new(vec![], vec![Some(true)]);
+        let (stopped_ok, _) = ws_ok.handle_stop(&mut ui_ok);
+        assert!(stopped_ok);
+        assert!(ws_ok.session_was_stopped());
     }
 }

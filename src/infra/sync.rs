@@ -7,6 +7,8 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::domain::{AppError, AppResult};
+pub use crate::infra::ssh::shell_single_quote;
+use crate::infra::ssh::SshTransport;
 use crate::ports::{ColabGateway, CommandRunner, SyncService, TerminalUi};
 
 const RSYNC_IGNORED_DIRS: &[&str] = &[
@@ -46,51 +48,16 @@ impl DefaultSyncService {
         Self { runner, gateway }
     }
 
-    fn build_proxy_command(&self, session: &str) -> String {
-        format!("{} ssh --proxy-mode -s {session}", self.gateway.colab_bin())
-    }
-
-    fn build_ssh_transport(&self, session: &str) -> String {
-        let proxy = self.build_proxy_command(session);
-        format!(
-            "ssh -o ProxyCommand=\"{proxy}\" -o ControlMaster=no -o ControlPath=none -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR"
-        )
-    }
-
-    fn build_ssh_base_args(&self, session: &str) -> Vec<String> {
-        vec![
-            "-o".to_string(),
-            format!("ProxyCommand={}", self.build_proxy_command(session)),
-            "-o".to_string(),
-            "ControlMaster=no".to_string(),
-            "-o".to_string(),
-            "ControlPath=none".to_string(),
-            "-o".to_string(),
-            "StrictHostKeyChecking=no".to_string(),
-            "-o".to_string(),
-            "UserKnownHostsFile=/dev/null".to_string(),
-            "-o".to_string(),
-            "LogLevel=ERROR".to_string(),
-            "root@colab".to_string(),
-        ]
+    fn ssh_transport(&self) -> SshTransport {
+        SshTransport::new(self.gateway.colab_bin())
     }
 
     fn ensure_remote_dir(&self, session: &str, remote_dest: &str) -> AppResult<()> {
         let escaped_dest = shell_single_quote(remote_dest);
         let mkdir_cmd = format!("mkdir -p {escaped_dest}");
-        let mut args = self.build_ssh_base_args(session);
-        args.push(mkdir_cmd);
-        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-
-        let rc = self.runner.run_interactive("ssh", &arg_refs)?;
-        if rc == 0 {
-            Ok(())
-        } else {
-            Err(AppError::CommandFailed {
-                code: rc,
-                message: "Failed to connect via SSH to create destination directory".to_string(),
-            })
-        }
+        self.ssh_transport()
+            .run_capture_with_retry(self.runner.as_ref(), session, &mkdir_cmd)?;
+        Ok(())
     }
 
     fn run_rsync(
@@ -100,7 +67,7 @@ impl DefaultSyncService {
         remote_dest: &str,
         quiet: bool,
     ) -> AppResult<i32> {
-        let ssh_transport = self.build_ssh_transport(session);
+        let ssh_transport = self.ssh_transport().rsync_rsh(session);
         let src_arg = format!("{}/", local_dir.to_string_lossy().trim_end_matches('/'));
         let dst_arg = format!("root@colab:{}/", remote_dest.trim_end_matches('/'));
         let mode_flag = if quiet { "-q" } else { "--progress" };
@@ -264,10 +231,6 @@ impl SyncService for DefaultSyncService {
     }
 }
 
-pub fn shell_single_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "'\\''"))
-}
-
 fn current_hms() -> String {
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -334,6 +297,11 @@ fn diff_snapshots(
             _ => changed.push(path.clone()),
         }
     }
+    for path in old.keys() {
+        if !new.contains_key(path) {
+            changed.push(path.clone());
+        }
+    }
     changed.sort();
     changed
 }
@@ -376,6 +344,21 @@ mod tests {
     }
 
     #[test]
+    fn diff_snapshots_detects_deleted_files() {
+        let t1 = UNIX_EPOCH + Duration::from_secs(100);
+
+        let mut old = HashMap::new();
+        old.insert(PathBuf::from("keep.py"), t1);
+        old.insert(PathBuf::from("removed.py"), t1);
+
+        let mut new = HashMap::new();
+        new.insert(PathBuf::from("keep.py"), t1);
+
+        let changed = diff_snapshots(&old, &new);
+        assert_eq!(changed, vec![PathBuf::from("removed.py")]);
+    }
+
+    #[test]
     fn shell_single_quote_escapes_apostrophes() {
         assert_eq!(
             shell_single_quote("/content/my'dir"),
@@ -384,22 +367,37 @@ mod tests {
     }
 
     #[test]
-    fn ssh_args_and_transport_disable_control_master() {
+    fn ensure_remote_dir_retries_429_and_uses_ssh_transport() {
+        use std::collections::VecDeque;
+        use std::sync::Mutex;
+
         use crate::domain::CommandOutput;
         use crate::infra::colab_cli::ColabCliGateway;
 
-        struct DummyRunner;
-        impl CommandRunner for DummyRunner {
+        struct MockRunner {
+            calls: Mutex<Vec<(String, Vec<String>)>>,
+            outputs: Mutex<VecDeque<CommandOutput>>,
+        }
+
+        impl CommandRunner for MockRunner {
             fn run_capture(
                 &self,
-                _p: &str,
-                _a: &[&str],
+                program: &str,
+                args: &[&str],
                 _s: Option<&str>,
             ) -> AppResult<CommandOutput> {
-                unreachable!()
+                self.calls.lock().unwrap().push((
+                    program.to_string(),
+                    args.iter().map(|s| (*s).to_string()).collect(),
+                ));
+                Ok(self.outputs.lock().unwrap().pop_front().unwrap())
             }
-            fn run_interactive(&self, _p: &str, _a: &[&str]) -> AppResult<i32> {
-                unreachable!()
+            fn run_interactive(&self, program: &str, args: &[&str]) -> AppResult<i32> {
+                self.calls.lock().unwrap().push((
+                    program.to_string(),
+                    args.iter().map(|s| (*s).to_string()).collect(),
+                ));
+                Ok(0)
             }
             fn run_streaming(&self, _p: &str, _a: &[&str], _s: Option<&str>) -> AppResult<i32> {
                 unreachable!()
@@ -409,20 +407,52 @@ mod tests {
             }
         }
 
-        let runner = Arc::new(DummyRunner);
+        let mux_gone = CommandOutput {
+            status_code: 255,
+            stdout: String::new(),
+            stderr: "No such file or directory".to_string(),
+        };
+        let err_429 = CommandOutput {
+            status_code: 255,
+            stdout: String::new(),
+            stderr: "HTTP 429: Already-active SSH session".to_string(),
+        };
+        let ok_out = CommandOutput {
+            status_code: 0,
+            stdout: String::new(),
+            stderr: String::new(),
+        };
+
+        #[cfg(unix)]
+        let outputs = vec![err_429, mux_gone.clone(), mux_gone, ok_out];
+        #[cfg(windows)]
+        let outputs = vec![err_429, mux_gone, ok_out];
+
+        let runner = Arc::new(MockRunner {
+            calls: Mutex::new(Vec::new()),
+            outputs: Mutex::new(outputs.into()),
+        });
         let gw = Arc::new(ColabCliGateway::with_binaries(
             runner.clone(),
             "/usr/local/bin/colab",
             "python3",
         ));
-        let svc = DefaultSyncService::new(runner, gw);
-        let transport = svc.build_ssh_transport("s1");
-        assert!(transport.contains("-o ControlMaster=no"));
-        assert!(transport.contains("-o ControlPath=none"));
+        let svc = DefaultSyncService::new(runner.clone(), gw);
 
-        let args = svc.build_ssh_base_args("s1");
-        assert!(args.windows(2).any(|w| w == ["-o", "ControlMaster=no"]));
-        assert!(args.windows(2).any(|w| w == ["-o", "ControlPath=none"]));
-        assert_eq!(args.last().map(String::as_str), Some("root@colab"));
+        svc.ensure_remote_dir("s1", "/content/my dir").unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            svc.run_rsync("s1", dir.path(), "/content/my dir", true)
+                .unwrap(),
+            0
+        );
+
+        let calls = runner.calls.lock().unwrap();
+        let rsync_call = calls.last().unwrap();
+        assert_eq!(rsync_call.0, "rsync");
+        let e_idx = rsync_call.1.iter().position(|a| a == "-e").unwrap();
+        assert!(rsync_call.1[e_idx + 1].starts_with("ssh "));
+        assert!(rsync_call.1[e_idx + 1].contains("ProxyCommand="));
     }
 }
