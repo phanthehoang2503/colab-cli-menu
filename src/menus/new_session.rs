@@ -2,6 +2,7 @@ use crate::domain::{
     AppResult, HardwareChoice, MenuItem, MenuNav, MenuSelection, MenuSpec, NewSessionConfig,
     SessionInfo, StatusBanner,
 };
+use crate::infra::state::AppState;
 use crate::menus::workspace::WorkspaceMenu;
 use crate::menus::{colored_prompt, prompt_input, PromptValue};
 use crate::ports::{
@@ -98,8 +99,46 @@ impl<'a> NewSessionMenu<'a> {
 
 impl MenuScreen for NewSessionMenu<'_> {
     fn run(&mut self, ui: &mut dyn TerminalUi) -> AppResult<MenuNav> {
+        let saved_preset = AppState::load_default().get_last_hardware();
+        let mut quick_preset: Option<(HardwareChoice, bool)> = None;
+
+        if let Some((hw, hm)) = saved_preset {
+            let hw_desc = if hm {
+                format!("{} · High-RAM", hw.label())
+            } else {
+                hw.label().to_string()
+            };
+            let spec = MenuSpec::new("NEW SESSION")
+                .breadcrumb("Main › New Session")
+                .status_pill(format!("Last: {hw_desc}"))
+                .items(vec![
+                    MenuItem::with_shortcut('f', format!("Quick Launch: {hw_desc}"))
+                        .description("Reuse last hardware preset (skip wizard)"),
+                    MenuItem::with_shortcut('n', "Custom configuration...")
+                        .description("Choose session name, hardware, and High-RAM step-by-step"),
+                    MenuItem::separator(),
+                    MenuItem::with_shortcut('q', "↩  Cancel").description("Go back"),
+                ])
+                .footer_hint("↑↓ Move · Enter Select · f Quick Launch · n Custom · q/Esc Cancel");
+
+            match ui.select_menu(&spec) {
+                MenuSelection::Selected(0) | MenuSelection::Shortcut('f' | 'F') => {
+                    quick_preset = Some((hw, hm));
+                }
+                MenuSelection::Selected(1) | MenuSelection::Shortcut('n' | 'N') => {}
+                _ => {
+                    self.last_status = Some(StatusBanner::warn("Session creation cancelled"));
+                    return Ok(MenuNav::Back);
+                }
+            }
+        }
+
         ui.clear_screen();
-        ui.draw_box_header("NEW SESSION · STEP 1/3");
+        ui.draw_box_header(if quick_preset.is_some() {
+            "QUICK LAUNCH · SESSION NAME"
+        } else {
+            "NEW SESSION · STEP 1/3"
+        });
         ui.println(&format!(
             "  {GRAY}Main › New Session › Session Name{RESET}\n"
         ));
@@ -118,36 +157,41 @@ impl MenuScreen for NewSessionMenu<'_> {
             }
         };
 
-        let hardware = match self.pick_hardware(ui, name.as_deref()) {
-            Some(hw) => hw,
-            None => {
-                self.last_status = Some(StatusBanner::warn("Session creation cancelled"));
-                return Ok(MenuNav::Back);
-            }
-        };
-
-        let mut high_mem = false;
-        if hardware.supports_high_mem() {
-            ui.clear_screen();
-            ui.draw_box_header("MEMORY CONFIGURATION · STEP 3/3");
-            ui.println(&format!("  {GRAY}Main › New Session › High-RAM{RESET}\n"));
-            ui.println(&format!(
-                "  {BOLD}Session name:{RESET} {}",
-                name.as_deref().unwrap_or("(auto)")
-            ));
-            ui.println(&format!(
-                "  {BOLD}Hardware:{RESET}     {}\n",
-                hardware.label()
-            ));
-
-            match ui.confirm("Enable High-RAM for this runtime?", false) {
-                Some(v) => high_mem = v,
+        let (hardware, high_mem) = if let Some((hw, hm)) = quick_preset {
+            (hw, hm)
+        } else {
+            let hardware = match self.pick_hardware(ui, name.as_deref()) {
+                Some(hw) => hw,
                 None => {
                     self.last_status = Some(StatusBanner::warn("Session creation cancelled"));
                     return Ok(MenuNav::Back);
                 }
+            };
+
+            let mut high_mem = false;
+            if hardware.supports_high_mem() {
+                ui.clear_screen();
+                ui.draw_box_header("MEMORY CONFIGURATION · STEP 3/3");
+                ui.println(&format!("  {GRAY}Main › New Session › High-RAM{RESET}\n"));
+                ui.println(&format!(
+                    "  {BOLD}Session name:{RESET} {}",
+                    name.as_deref().unwrap_or("(auto)")
+                ));
+                ui.println(&format!(
+                    "  {BOLD}Hardware:{RESET}     {}\n",
+                    hardware.label()
+                ));
+
+                match ui.confirm("Enable High-RAM for this runtime?", false) {
+                    Some(v) => high_mem = v,
+                    None => {
+                        self.last_status = Some(StatusBanner::warn("Session creation cancelled"));
+                        return Ok(MenuNav::Back);
+                    }
+                }
             }
-        }
+            (hardware, high_mem)
+        };
 
         let config = NewSessionConfig {
             name: name.clone(),
@@ -202,6 +246,9 @@ impl MenuScreen for NewSessionMenu<'_> {
 
         match self.gateway.new_session(&config) {
             Ok(0) => {
+                let mut state = AppState::load_default();
+                state.set_last_hardware(config.hardware, config.high_mem);
+                state.save_default();
                 self.last_status = Some(StatusBanner::ok("New session created"));
                 ui.show_loading("Opening workspace...");
                 let sessions = self.gateway.get_active_sessions().unwrap_or_default();

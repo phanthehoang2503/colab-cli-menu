@@ -266,6 +266,31 @@ impl HardwareChoice {
             Self::TpuV6e1 => "TPU v6e1",
         }
     }
+
+    pub fn as_id(self) -> &'static str {
+        match self {
+            Self::Cpu => "cpu",
+            Self::GpuT4 => "gpu_t4",
+            Self::GpuL4 => "gpu_l4",
+            Self::GpuA100 => "gpu_a100",
+            Self::GpuH100 => "gpu_h100",
+            Self::TpuV5e1 => "tpu_v5e1",
+            Self::TpuV6e1 => "tpu_v6e1",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        match id.trim().to_ascii_lowercase().as_str() {
+            "cpu" => Some(Self::Cpu),
+            "gpu_t4" => Some(Self::GpuT4),
+            "gpu_l4" => Some(Self::GpuL4),
+            "gpu_a100" => Some(Self::GpuA100),
+            "gpu_h100" => Some(Self::GpuH100),
+            "tpu_v5e1" => Some(Self::TpuV5e1),
+            "tpu_v6e1" => Some(Self::TpuV6e1),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -532,7 +557,7 @@ impl TransferPlan {
 
 #[cfg(test)]
 mod tests {
-    use super::{days_from_civil, MenuSpec, TokenExpiryStatus, TokenInfo};
+    use super::{days_from_civil, HardwareChoice, MenuSpec, TokenExpiryStatus, TokenInfo};
 
     fn token_with_expiry(expiry: Option<&str>) -> TokenInfo {
         TokenInfo {
@@ -629,5 +654,21 @@ mod tests {
                 TokenExpiryStatus::Valid
             );
         }
+    }
+
+    #[test]
+    fn hardware_choice_id_roundtrip() {
+        for hw in [
+            HardwareChoice::Cpu,
+            HardwareChoice::GpuT4,
+            HardwareChoice::GpuL4,
+            HardwareChoice::GpuA100,
+            HardwareChoice::GpuH100,
+            HardwareChoice::TpuV5e1,
+            HardwareChoice::TpuV6e1,
+        ] {
+            assert_eq!(HardwareChoice::from_id(hw.as_id()), Some(hw));
+        }
+        assert_eq!(HardwareChoice::from_id("unknown"), None);
     }
 }

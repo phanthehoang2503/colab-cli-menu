@@ -5,6 +5,8 @@ use crate::domain::{
 };
 use crate::infra::browser;
 use crate::infra::ide::{self, IdeKind};
+use crate::infra::state::{AppState, CommandSnippet};
+use crate::infra::telemetry;
 use crate::infra::tunnel::TunnelManager;
 use crate::menus::files::FilesMenu;
 use crate::menus::tunnels::TunnelsMenu;
@@ -27,6 +29,7 @@ enum WorkspaceAction {
     OpenUrl,
     OpenIde,
     Tunnels,
+    GpuSnapshot,
     Exec,
     RestartKernel,
     Status,
@@ -47,6 +50,28 @@ enum IdePickAction {
     ConfigOnly,
     Cancel,
 }
+
+enum ExecPickAction {
+    Builtin(usize),
+    Custom(usize),
+    EnterCustom,
+    DeleteCustom,
+    Cancel,
+}
+
+const BUILTIN_SNIPPETS: &[(&str, &str)] = &[
+    ("GPU & CUDA info", "!nvidia-smi"),
+    ("Disk usage (/content)", "!df -h /content"),
+    ("Python processes", "!ps aux | grep python"),
+    (
+        "PyTorch + CUDA check",
+        "import torch; print(torch.__version__, 'CUDA:', torch.cuda.is_available(), torch.cuda.get_device_name(0) if torch.cuda.is_available() else '')",
+    ),
+    (
+        "Installed ML packages",
+        "!pip list | grep -iE 'torch|transformers|diffusers|accelerate|vllm|unsloth|jax'",
+    ),
+];
 
 pub struct WorkspaceMenu<'a> {
     session: SessionInfo,
@@ -72,6 +97,10 @@ impl<'a> WorkspaceMenu<'a> {
         runner: &'a dyn CommandRunner,
     ) -> Self {
         let tunnel_manager = TunnelManager::new(session.name.clone(), gateway.colab_bin());
+        let last_sync_paths = AppState::load_default()
+            .get_sync_paths(&session.name)
+            .filter(|pair| Path::new(&pair.local_dir).is_dir())
+            .map(|pair| (PathBuf::from(&pair.local_dir), pair.remote_dir.clone()));
         Self {
             session,
             gateway,
@@ -80,7 +109,7 @@ impl<'a> WorkspaceMenu<'a> {
             log_stream,
             remote_fs,
             runner,
-            last_sync_paths: None,
+            last_sync_paths,
             stopped: false,
             tunnel_manager,
         }
@@ -161,6 +190,13 @@ impl<'a> WorkspaceMenu<'a> {
         };
 
         self.last_sync_paths = Some((abs_src.clone(), rdest.clone()));
+        let mut state = AppState::load_default();
+        state.set_sync_paths(
+            &self.session.name,
+            abs_src.to_string_lossy().into_owned(),
+            rdest.clone(),
+        );
+        state.save_default();
         Ok((abs_src, rdest))
     }
 
@@ -280,14 +316,140 @@ impl<'a> WorkspaceMenu<'a> {
     }
 
     fn handle_exec(&self, ui: &mut dyn TerminalUi) -> StatusBanner {
-        ui.println("");
-        let cmd = match prompt_input(ui, "Command or code to execute [q: cancel]: ", false, true) {
-            PromptValue::Value(v) if !v.is_empty() => v,
+        self.handle_exec_with(ui, None)
+    }
+
+    fn handle_exec_with(&self, ui: &mut dyn TerminalUi, state_path: Option<&Path>) -> StatusBanner {
+        let mut state = match state_path {
+            Some(p) => AppState::load_from(p),
+            None => AppState::load_default(),
+        };
+
+        let mut items = Vec::new();
+        let mut actions: Vec<Option<ExecPickAction>> = Vec::new();
+
+        items.push(MenuItem::group("Quick Snippets"));
+        actions.push(None);
+        for (i, (label, cmd)) in BUILTIN_SNIPPETS.iter().enumerate() {
+            let mut item = MenuItem::new(*label).description(*cmd);
+            if let Some(ch) = char::from_digit((i + 1) as u32, 10) {
+                if i < 9 {
+                    item = item.shortcut(ch);
+                }
+            }
+            items.push(item);
+            actions.push(Some(ExecPickAction::Builtin(i)));
+        }
+
+        if !state.custom_snippets.is_empty() {
+            items.push(MenuItem::group("Saved Custom Snippets"));
+            actions.push(None);
+            for (i, snip) in state.custom_snippets.iter().enumerate() {
+                let mut item = MenuItem::new(&snip.label).description(&snip.command);
+                let idx = BUILTIN_SNIPPETS.len() + i;
+                if let Some(ch) = char::from_digit((idx + 1) as u32, 10) {
+                    if idx < 9 {
+                        item = item.shortcut(ch);
+                    }
+                }
+                items.push(item);
+                actions.push(Some(ExecPickAction::Custom(i)));
+            }
+        }
+
+        items.push(MenuItem::separator());
+        actions.push(None);
+
+        items.push(
+            MenuItem::with_shortcut('e', "Enter custom command / code...")
+                .description("Run any shell (!cmd) or Python snippet"),
+        );
+        actions.push(Some(ExecPickAction::EnterCustom));
+
+        if !state.custom_snippets.is_empty() {
+            items.push(
+                MenuItem::with_shortcut('d', "Delete a saved snippet")
+                    .description("Remove one of your saved custom snippets"),
+            );
+            actions.push(Some(ExecPickAction::DeleteCustom));
+        }
+
+        items.push(MenuItem::with_shortcut('q', "Cancel"));
+        actions.push(Some(ExecPickAction::Cancel));
+
+        let spec = MenuSpec::new(format!("RUN COMMAND & SNIPPETS: {}", self.session.name))
+            .breadcrumb(format!("Main › Sessions › {} › Exec", self.session.name))
+            .status_pill(format!(
+                "{} built-in · {} saved",
+                BUILTIN_SNIPPETS.len(),
+                state.custom_snippets.len()
+            ))
+            .items(items)
+            .footer_hint("↑↓ Move · 1-9 Snippet · e Enter Custom · d Delete Saved · q/Esc Cancel");
+
+        let choice = match ui.select_menu(&spec) {
+            MenuSelection::Selected(idx) => match actions.get(idx).and_then(|a| a.as_ref()) {
+                Some(ExecPickAction::Builtin(i)) => ExecPickAction::Builtin(*i),
+                Some(ExecPickAction::Custom(i)) => ExecPickAction::Custom(*i),
+                Some(ExecPickAction::EnterCustom) => ExecPickAction::EnterCustom,
+                Some(ExecPickAction::DeleteCustom) => ExecPickAction::DeleteCustom,
+                Some(ExecPickAction::Cancel) | None => {
+                    return StatusBanner::warn("Execution cancelled")
+                }
+            },
+            MenuSelection::Shortcut('e' | 'E') => ExecPickAction::EnterCustom,
+            MenuSelection::Shortcut('d' | 'D') if !state.custom_snippets.is_empty() => {
+                ExecPickAction::DeleteCustom
+            }
             _ => return StatusBanner::warn("Execution cancelled"),
         };
 
-        let banner = match self.gateway.exec(Some(&self.session.name), &cmd, None) {
-            Ok(0) => StatusBanner::ok("Execution complete"),
+        let (cmd, was_custom_entry) = match choice {
+            ExecPickAction::Builtin(i) => (BUILTIN_SNIPPETS[i].1.to_string(), false),
+            ExecPickAction::Custom(i) => (state.custom_snippets[i].command.clone(), false),
+            ExecPickAction::DeleteCustom => {
+                return self.handle_delete_custom_snippet(ui, &mut state, state_path);
+            }
+            ExecPickAction::EnterCustom => {
+                ui.println("");
+                match prompt_input(ui, "Command or code to execute [q: cancel]: ", false, true) {
+                    PromptValue::Value(v) if !v.is_empty() => (v, true),
+                    _ => return StatusBanner::warn("Execution cancelled"),
+                }
+            }
+            ExecPickAction::Cancel => return StatusBanner::warn("Execution cancelled"),
+        };
+
+        ui.println(&format!("\n{CYAN}Running:{RESET} {cmd}\n"));
+        let res = self.gateway.exec(Some(&self.session.name), &cmd, None);
+
+        let banner = match res {
+            Ok(0) => {
+                if was_custom_entry {
+                    if let Some(true) =
+                        ui.confirm("Save this command as a reusable snippet?", false)
+                    {
+                        if let PromptValue::Value(label) =
+                            prompt_input(ui, "Snippet label [q: cancel]: ", false, true)
+                        {
+                            let trimmed = label.trim();
+                            if !trimmed.is_empty() {
+                                state.custom_snippets.push(CommandSnippet {
+                                    label: trimmed.to_string(),
+                                    command: cmd.clone(),
+                                });
+                                match state_path {
+                                    Some(p) => {
+                                        let _ = state.save_to(p);
+                                    }
+                                    None => state.save_default(),
+                                }
+                            }
+                        }
+                    }
+                }
+                StatusBanner::ok("Execution complete")
+            }
             Ok(code) => StatusBanner::err(format!("Execution failed (exit code {code})")),
             Err(e) => {
                 ui.eprintln(&format!("{RED}{e}{RESET}"));
@@ -298,15 +460,65 @@ impl<'a> WorkspaceMenu<'a> {
         banner
     }
 
+    fn handle_delete_custom_snippet(
+        &self,
+        ui: &mut dyn TerminalUi,
+        state: &mut AppState,
+        state_path: Option<&Path>,
+    ) -> StatusBanner {
+        let mut items: Vec<MenuItem> = state
+            .custom_snippets
+            .iter()
+            .enumerate()
+            .map(|(i, snip)| {
+                let mut item = MenuItem::new(&snip.label).description(&snip.command);
+                if let Some(ch) = char::from_digit((i + 1) as u32, 10) {
+                    if i < 9 {
+                        item = item.shortcut(ch);
+                    }
+                }
+                item
+            })
+            .collect();
+        items.push(MenuItem::separator());
+        items.push(MenuItem::with_shortcut('q', "Cancel"));
+
+        let spec = MenuSpec::new("DELETE SAVED SNIPPET")
+            .breadcrumb(format!(
+                "Main › Sessions › {} › Exec › Delete",
+                self.session.name
+            ))
+            .items(items);
+
+        let remove_idx = match ui.select_menu(&spec) {
+            MenuSelection::Selected(idx) if idx < state.custom_snippets.len() => idx,
+            _ => return StatusBanner::warn("Snippet deletion cancelled"),
+        };
+
+        let removed = state.custom_snippets.remove(remove_idx);
+        match state_path {
+            Some(p) => {
+                let _ = state.save_to(p);
+            }
+            None => state.save_default(),
+        }
+        StatusBanner::ok(format!("Deleted snippet '{}'", removed.label))
+    }
+
     fn pick_remote_log(&self, ui: &mut dyn TerminalUi, detected: &[String]) -> Option<String> {
+        let saved_log = AppState::load_default()
+            .get_last_log(&self.session.name)
+            .map(ToString::to_string);
+        let fallback_log = saved_log.as_deref().unwrap_or("/content/train.log");
+
         if detected.is_empty() {
             return match prompt_input(
                 ui,
-                "Log file path on Colab [default: /content/train.log, q: cancel]: ",
+                &format!("Log file path on Colab [default: {fallback_log}, q: cancel]: "),
                 false,
                 true,
             ) {
-                PromptValue::Value(v) if v.is_empty() => Some("/content/train.log".to_string()),
+                PromptValue::Value(v) if v.is_empty() => Some(fallback_log.to_string()),
                 PromptValue::Value(v) => Some(v),
                 PromptValue::Cancelled | PromptValue::Eof => None,
             };
@@ -349,7 +561,7 @@ impl<'a> WorkspaceMenu<'a> {
             MenuSelection::Selected(idx) => match actions.get(idx).and_then(|a| a.as_ref()) {
                 Some(LogPickAction::Detected(i)) => Some(detected[*i].clone()),
                 Some(LogPickAction::Manual) => {
-                    let default_log = detected[0].as_str();
+                    let default_log = saved_log.as_deref().unwrap_or(detected[0].as_str());
                     match prompt_input(
                         ui,
                         &format!("Log file path on Colab [default: {default_log}, q: cancel]: "),
@@ -364,7 +576,7 @@ impl<'a> WorkspaceMenu<'a> {
                 Some(LogPickAction::Cancel) | None => None,
             },
             MenuSelection::Shortcut('p' | 'P') => {
-                let default_log = detected[0].as_str();
+                let default_log = saved_log.as_deref().unwrap_or(detected[0].as_str());
                 match prompt_input(
                     ui,
                     &format!("Log file path on Colab [default: {default_log}, q: cancel]: "),
@@ -397,6 +609,10 @@ impl<'a> WorkspaceMenu<'a> {
             Some(path) => path,
             None => return StatusBanner::warn("Log stream cancelled"),
         };
+
+        let mut state = AppState::load_default();
+        state.set_last_log(&self.session.name, &remote_log);
+        state.save_default();
 
         let raw_local = match prompt_input(
             ui,
@@ -743,6 +959,34 @@ impl<'a> WorkspaceMenu<'a> {
             }
         }
     }
+
+    fn handle_gpu_snapshot(&self, ui: &mut dyn TerminalUi) -> StatusBanner {
+        ui.clear_screen();
+        ui.draw_box_header(&format!("RUNTIME SNAPSHOT: {}", self.session.name));
+        ui.println("");
+        ui.show_loading("Collecting GPU / RAM / Disk snapshot...");
+        let res = telemetry::fetch_runtime_snapshot(
+            self.runner,
+            self.gateway.colab_bin(),
+            &self.session.name,
+        );
+        ui.clear_loading();
+
+        let banner = match res {
+            Ok(snapshot) => {
+                ui.println(&telemetry::format_runtime_snapshot(&snapshot));
+                StatusBanner::ok("Runtime snapshot updated")
+            }
+            Err(e) => {
+                ui.eprintln(&format!("{RED}{e}{RESET}"));
+                StatusBanner::err(format!("Snapshot failed: {e}"))
+            }
+        };
+
+        ui.println("");
+        ui.wait_for_key("Press any key to go back...");
+        banner
+    }
 }
 
 impl MenuScreen for WorkspaceMenu<'_> {
@@ -830,6 +1074,10 @@ impl MenuScreen for WorkspaceMenu<'_> {
             push_item(
                 MenuItem::with_shortcut('p', tunnels_label),
                 Some(WorkspaceAction::Tunnels),
+            );
+            push_item(
+                MenuItem::with_shortcut('g', "GPU / RAM / Disk"),
+                Some(WorkspaceAction::GpuSnapshot),
             );
 
             push_item(MenuItem::separator(), None);
@@ -932,6 +1180,7 @@ impl MenuScreen for WorkspaceMenu<'_> {
                         return Ok(MenuNav::Exit);
                     }
                 }
+                WorkspaceAction::GpuSnapshot => last_status = Some(self.handle_gpu_snapshot(ui)),
                 WorkspaceAction::Exec => last_status = Some(self.handle_exec(ui)),
                 WorkspaceAction::RestartKernel => {
                     last_status = Some(self.handle_restart_kernel(ui));
@@ -989,6 +1238,7 @@ mod tests {
         RemoteEntry, SessionInfo, StatusBanner, StatusLevel, TokenInfo,
     };
     use crate::infra::ide::IdeKind;
+    use crate::infra::state::AppState;
     use crate::ports::{
         ColabGateway, CommandRunner, LogStreamService, RemoteFileBrowser, SyncService, TerminalUi,
         TransferService,
@@ -999,6 +1249,7 @@ mod tests {
         restart_res: AppResult<i32>,
         stop_res: AppResult<i32>,
         url_res: AppResult<CommandOutput>,
+        exec_cmds: Mutex<Vec<String>>,
     }
 
     impl Default for MockGateway {
@@ -1012,6 +1263,7 @@ mod tests {
                     stdout: String::new(),
                     stderr: String::new(),
                 }),
+                exec_cmds: Mutex::new(Vec::new()),
             }
         }
     }
@@ -1051,7 +1303,8 @@ mod tests {
         fn url(&self, _s: &str) -> AppResult<CommandOutput> {
             self.url_res.clone()
         }
-        fn exec(&self, _s: Option<&str>, _c: &str, _t: Option<u64>) -> AppResult<i32> {
+        fn exec(&self, _s: Option<&str>, c: &str, _t: Option<u64>) -> AppResult<i32> {
+            self.exec_cmds.lock().unwrap().push(c.to_string());
             self.exec_res.clone()
         }
         fn ls(&self, _s: &str, _r: &str) -> AppResult<CommandOutput> {
@@ -1197,12 +1450,21 @@ mod tests {
     struct MockUi {
         lines: RefCell<VecDeque<ReadOutcome>>,
         confirms: RefCell<VecDeque<Option<bool>>>,
+        selections: RefCell<VecDeque<MenuSelection>>,
         printed: RefCell<Vec<String>>,
         prompts: RefCell<Vec<String>>,
     }
 
     impl MockUi {
         fn new(lines: Vec<&str>, confirms: Vec<Option<bool>>) -> Self {
+            Self::with_selections(lines, confirms, Vec::new())
+        }
+
+        fn with_selections(
+            lines: Vec<&str>,
+            confirms: Vec<Option<bool>>,
+            selections: Vec<MenuSelection>,
+        ) -> Self {
             Self {
                 lines: RefCell::new(
                     lines
@@ -1211,6 +1473,7 @@ mod tests {
                         .collect(),
                 ),
                 confirms: RefCell::new(confirms.into()),
+                selections: RefCell::new(selections.into()),
                 printed: RefCell::new(Vec::new()),
                 prompts: RefCell::new(Vec::new()),
             }
@@ -1236,7 +1499,10 @@ mod tests {
                 .unwrap_or(ReadOutcome::Eof)
         }
         fn select_menu(&mut self, _spec: &MenuSpec) -> MenuSelection {
-            MenuSelection::Back
+            self.selections
+                .borrow_mut()
+                .pop_front()
+                .unwrap_or(MenuSelection::Back)
         }
         fn confirm(&mut self, _prompt: &str, _default: bool) -> Option<bool> {
             self.confirms.borrow_mut().pop_front().unwrap_or(None)
@@ -1313,7 +1579,11 @@ mod tests {
         };
         let svc = MockServices::default();
         let mut ws = WorkspaceMenu::new(test_session(), &gw, &svc, &svc, &svc, &svc, &svc);
-        let mut ui = MockUi::new(vec!["echo hi"], vec![Some(true), Some(true)]);
+        let mut ui = MockUi::with_selections(
+            vec!["echo hi"],
+            vec![Some(true), Some(true)],
+            vec![MenuSelection::Shortcut('e')],
+        );
 
         let exec_banner = ws.handle_exec(&mut ui);
         assert_eq!(exec_banner.level, StatusLevel::Err);
@@ -1421,5 +1691,85 @@ mod tests {
             ide_call.1,
             vec!["--remote", "ssh-remote+colab-s1", "/content"]
         );
+    }
+
+    #[test]
+    fn handle_gpu_snapshot_renders_formatted_gpu_and_ram_info() {
+        struct SnapshotRunner;
+        impl CommandRunner for SnapshotRunner {
+            fn run_capture(
+                &self,
+                _p: &str,
+                _a: &[&str],
+                _s: Option<&str>,
+            ) -> AppResult<CommandOutput> {
+                Ok(CommandOutput {
+                    status_code: 0,
+                    stdout: "COLAB_MENU_SNAPSHOT:{\"gpus\":[{\"name\":\"NVIDIA L4\",\"util_pct\":80,\"mem_used_mb\":12000,\"mem_total_mb\":24000,\"temp_c\":71}],\"ram_used_mb\":8192,\"ram_total_mb\":53248,\"disk_used_gb\":20.0,\"disk_total_gb\":120.0,\"disk_free_gb\":100.0,\"python_procs\":[]}\n".to_string(),
+                    stderr: String::new(),
+                })
+            }
+            fn run_interactive(&self, _p: &str, _a: &[&str]) -> AppResult<i32> {
+                Ok(0)
+            }
+            fn run_streaming(&self, _p: &str, _a: &[&str], _s: Option<&str>) -> AppResult<i32> {
+                Ok(0)
+            }
+            fn normalize_local_path(&self, raw: &str) -> String {
+                raw.to_string()
+            }
+        }
+
+        let gw = MockGateway::default();
+        let svc = MockServices::default();
+        let runner = SnapshotRunner;
+        let ws = WorkspaceMenu::new(test_session(), &gw, &svc, &svc, &svc, &svc, &runner);
+        let mut ui = MockUi::new(vec![], vec![]);
+
+        let banner = ws.handle_gpu_snapshot(&mut ui);
+        assert_eq!(banner.level, StatusLevel::Ok);
+        let printed = ui.printed.borrow().join("\n");
+        assert!(printed.contains("NVIDIA L4"));
+        assert!(printed.contains("12000 / 24000 MB"));
+        assert!(printed.contains("100.0 GB free on /content"));
+    }
+
+    #[test]
+    fn handle_exec_with_runs_builtin_saves_custom_and_deletes_snippet() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state_path = tmp.path().join("state.json");
+
+        let gw = MockGateway::default();
+        let svc = MockServices::default();
+        let ws = WorkspaceMenu::new(test_session(), &gw, &svc, &svc, &svc, &svc, &svc);
+
+        // 1) Run first built-in snippet (index 1, after group header 0)
+        let mut ui_builtin =
+            MockUi::with_selections(vec![], vec![], vec![MenuSelection::Selected(1)]);
+        let b1 = ws.handle_exec_with(&mut ui_builtin, Some(&state_path));
+        assert_eq!(b1.level, StatusLevel::Ok);
+        assert_eq!(gw.exec_cmds.lock().unwrap()[0], "!nvidia-smi");
+
+        // 2) Run custom command and save as snippet
+        let mut ui_save = MockUi::with_selections(
+            vec!["!ls -la /content", "List Content"],
+            vec![Some(true)],
+            vec![MenuSelection::Shortcut('e')],
+        );
+        let b2 = ws.handle_exec_with(&mut ui_save, Some(&state_path));
+        assert_eq!(b2.level, StatusLevel::Ok);
+        let saved = AppState::load_from(&state_path);
+        assert_eq!(saved.custom_snippets.len(), 1);
+        assert_eq!(saved.custom_snippets[0].label, "List Content");
+
+        // 3) Delete saved snippet
+        let mut ui_del = MockUi::with_selections(
+            vec![],
+            vec![],
+            vec![MenuSelection::Shortcut('d'), MenuSelection::Selected(0)],
+        );
+        let b3 = ws.handle_exec_with(&mut ui_del, Some(&state_path));
+        assert_eq!(b3.level, StatusLevel::Ok);
+        assert!(AppState::load_from(&state_path).custom_snippets.is_empty());
     }
 }

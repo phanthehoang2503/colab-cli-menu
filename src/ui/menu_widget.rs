@@ -671,9 +671,186 @@ pub fn wait_for_key_impl(ui: &mut AnsiTerminalUi, hint: &str) {
     let _ = io::stdout().flush();
 }
 
+pub fn pager_clamp_offset(offset: usize, total_lines: usize, page_height: usize) -> usize {
+    let max_offset = total_lines.saturating_sub(page_height.max(1));
+    offset.min(max_offset)
+}
+
+fn truncate_to_chars(s: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let count = s.chars().count();
+    if count <= max_chars {
+        s.to_string()
+    } else if max_chars <= 3 {
+        s.chars().take(max_chars).collect()
+    } else {
+        let mut out: String = s.chars().take(max_chars - 3).collect();
+        out.push_str("...");
+        out
+    }
+}
+
+pub fn view_pager_impl(ui: &mut AnsiTerminalUi, title: &str, subtitle: &str, content: &str) {
+    ui.clear_loading();
+    let lines: Vec<&str> = if content.is_empty() {
+        vec![""]
+    } else {
+        content.lines().collect()
+    };
+    let total_lines = lines.len();
+
+    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        ui.println(&format!(
+            "{}{}{} ({})\n",
+            colors::CYAN,
+            title,
+            colors::RESET,
+            subtitle
+        ));
+        for line in &lines {
+            ui.println(line);
+        }
+        wait_for_key_impl(ui, "Press any key to go back...");
+        return;
+    }
+
+    let _guard = match RawModeGuard::new(true) {
+        Ok(g) => g,
+        Err(_) => {
+            for line in &lines {
+                ui.println(line);
+            }
+            wait_for_key_impl(ui, "Press any key to go back...");
+            return;
+        }
+    };
+
+    ui.clear_screen();
+    let mut offset = 0usize;
+
+    loop {
+        let (cols, rows) = crossterm::terminal::size().unwrap_or((80, 24));
+        let page_height = (rows as usize).saturating_sub(5).max(4);
+        offset = pager_clamp_offset(offset, total_lines, page_height);
+        let end = (offset + page_height).min(total_lines);
+        let content_width = (cols as usize).saturating_sub(10).max(20);
+
+        let mut out = io::stdout();
+        let _ = execute!(out, MoveTo(0, 0), Clear(ClearType::FromCursorDown));
+
+        let header_title = truncate_to_chars(title, (cols as usize).saturating_sub(4));
+        let _ = write!(
+            out,
+            "  {}{}{}  {}{}{}\r\n",
+            colors::CYAN,
+            colors::BOLD,
+            header_title,
+            colors::GRAY,
+            subtitle,
+            colors::RESET
+        );
+        let _ = write!(
+            out,
+            "  {}─────────────────────────────────────────────────────────────{}\r\n",
+            colors::GRAY,
+            colors::RESET
+        );
+
+        for (i, line) in lines[offset..end].iter().enumerate() {
+            let line_no = offset + i + 1;
+            let clipped = truncate_to_chars(line, content_width);
+            let _ = write!(
+                out,
+                "  {}{:>4} │{} {}\r\n",
+                colors::GRAY,
+                line_no,
+                colors::RESET,
+                clipped
+            );
+        }
+        for _ in (end - offset)..page_height {
+            let _ = write!(out, "\r\n");
+        }
+
+        let pct = ((end as f64 / total_lines.max(1) as f64) * 100.0).round() as usize;
+        let _ = write!(
+            out,
+            "  {}─────────────────────────────────────────────────────────────{}\r\n",
+            colors::GRAY,
+            colors::RESET
+        );
+        let _ = write!(
+            out,
+            "  {}Lines {}-{} / {} ({}%) · ↑↓/jk Scroll · PgUp/PgDn · g/G Top/End · q/Esc Back{}",
+            colors::GRAY,
+            offset + 1,
+            end,
+            total_lines,
+            pct,
+            colors::RESET
+        );
+        let _ = out.flush();
+
+        let ev = match event::read() {
+            Ok(ev) => ev,
+            Err(_) => break,
+        };
+
+        if matches!(ev, Event::Resize(_, _)) {
+            ui.clear_screen();
+            continue;
+        }
+
+        let Event::Key(key) = ev else {
+            continue;
+        };
+        if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
+            continue;
+        }
+
+        if key.modifiers.contains(KeyModifiers::CONTROL)
+            && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C'))
+        {
+            break;
+        }
+
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('Q') => break,
+            KeyCode::Up | KeyCode::Char('k') => {
+                offset = offset.saturating_sub(1);
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                offset = pager_clamp_offset(offset.saturating_add(1), total_lines, page_height);
+            }
+            KeyCode::PageUp | KeyCode::Char('b') => {
+                offset = offset.saturating_sub(page_height.saturating_sub(1).max(1));
+            }
+            KeyCode::PageDown | KeyCode::Char(' ') => {
+                offset = pager_clamp_offset(
+                    offset.saturating_add(page_height.saturating_sub(1).max(1)),
+                    total_lines,
+                    page_height,
+                );
+            }
+            KeyCode::Home | KeyCode::Char('g') => {
+                offset = 0;
+            }
+            KeyCode::End | KeyCode::Char('G') => {
+                offset = pager_clamp_offset(total_lines, total_lines, page_height);
+            }
+            _ => {}
+        }
+    }
+
+    print!("\r\n");
+    let _ = io::stdout().flush();
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{build_layout, initial_active_pos};
+    use super::{build_layout, initial_active_pos, pager_clamp_offset};
     use crate::domain::{MenuItem, MenuSpec};
 
     #[test]
@@ -742,5 +919,14 @@ mod tests {
         assert_eq!(initial_active_pos(&sel, Some(2)), 1);
         assert_eq!(initial_active_pos(&sel, Some(4)), 2);
         assert_eq!(initial_active_pos(&sel, Some(10)), 2);
+    }
+
+    #[test]
+    fn pager_clamp_offset_clamps_within_bounds() {
+        assert_eq!(pager_clamp_offset(0, 100, 20), 0);
+        assert_eq!(pager_clamp_offset(50, 100, 20), 50);
+        assert_eq!(pager_clamp_offset(95, 100, 20), 80);
+        assert_eq!(pager_clamp_offset(5, 10, 20), 0);
+        assert_eq!(pager_clamp_offset(3, 0, 20), 0);
     }
 }

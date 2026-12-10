@@ -5,7 +5,9 @@ pub mod log_stream;
 pub mod remote_fs;
 pub mod runner;
 pub mod ssh;
+pub mod state;
 pub mod sync;
+pub mod telemetry;
 pub mod transfer;
 pub mod tunnel;
 
@@ -14,6 +16,8 @@ pub use log_stream::DefaultLogStreamService;
 pub use remote_fs::DefaultRemoteFileBrowser;
 pub use runner::{normalize_local_path, ProcessRunner};
 pub use ssh::SshTransport;
+pub use state::AppState;
 pub use sync::DefaultSyncService;
+pub use telemetry::{fetch_runtime_snapshot, format_runtime_snapshot, RuntimeSnapshot};
 pub use transfer::DefaultTransferService;
 pub use tunnel::TunnelManager;

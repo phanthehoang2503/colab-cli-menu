@@ -17,7 +17,7 @@ use rustyline::{CompletionType, Config, Context, Editor, Helper};
 
 use crate::domain::{MenuSelection, MenuSpec, ReadOutcome, StatusBanner, StatusLevel};
 use crate::ports::TerminalUi;
-use crate::ui::menu_widget::{confirm_impl, select_menu_impl, wait_for_key_impl};
+use crate::ui::menu_widget::{confirm_impl, select_menu_impl, view_pager_impl, wait_for_key_impl};
 
 pub mod colors {
     pub const RESET: &str = "\x1b[0m";
@@ -424,6 +424,10 @@ impl TerminalUi for AnsiTerminalUi {
 
     fn wait_for_key(&mut self, hint: &str) {
         wait_for_key_impl(self, hint);
+    }
+
+    fn view_pager(&mut self, title: &str, subtitle: &str, content: &str) {
+        view_pager_impl(self, title, subtitle, content);
     }
 }
 
