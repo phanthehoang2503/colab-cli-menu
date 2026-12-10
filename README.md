@@ -6,13 +6,16 @@
 
 - **Interactive Arrow-Key Menus**: Full-screen redraws (`Clear` + `Purge`), `↑/↓` (`j/k`) navigation, `←/→` 2-column workspace grid, single-key shortcuts, and `[y/N]` confirmations.
 - **Environment Diagnostics (`colab-menu doctor`)**: Preflight check for OS/WSL environment, `colab` binary, Python + `colab_cli` importability, OAuth token status/expiry, OpenSSH `ControlMaster` capability, and `rsync`.
-- **Session Lifecycle**: List active runtimes, inspect hardware/compute units, spin up new GPU/TPU/CPU sessions (with High-RAM toggle), restart kernels, or stop sessions.
+- **Session Lifecycle**: List active runtimes, inspect hardware/compute units, spin up new GPU/TPU/CPU sessions (with High-RAM toggle and **Quick Launch** preset reuse), restart kernels, or stop sessions.
+- **Persistent Workspace Memory (`state.json`)**: Automatically remembers sync paths, log paths, File Manager `cwd`, last hardware preset, and saved command snippets across restarts (`~/.config/colab-menu/state.json` on Linux/WSL, `%APPDATA%\colab-menu\state.json` on Windows, or `COLAB_MENU_STATE_PATH`).
+- **1-Key GPU / RAM / Disk Snapshot (`g`)**: View live `nvidia-smi` GPU utilization/VRAM, host RAM, `/content` disk usage, and top Python processes in one keystroke.
 - **Workspace & File Transfer**:
   - **Rsync** & **Auto-Sync** watcher for local project folders.
   - **Zip Pack & Upload** (automatically skips `.git`, `node_modules`, `target`, `__pycache__`, etc., with Zip Slip protection and remote free disk space preflight checks).
   - **Smart Chunked Upload** for large files (explicit part manifest, remote disk preflight check, and automatic cleanup on partial failure).
   - **Google Drive Mount** helper.
-- **Remote File Browser**: Browse `/content` (or any path), preview files, download, upload, and delete with confirmation.
+- **Remote File Browser**: Browse `/content` (or any path), filter entries live (`/`), inspect up to 500 lines in a scrollable pager, download files or archive-and-download folders (`.zip` via `z`), upload, and delete with confirmation.
+- **Quick Command Snippets (`9`)**: Run built-in ML/system snippets (`nvidia-smi`, `df`, `ps`, PyTorch CUDA check, ML packages) or save/reuse your own custom commands.
 - **Live Log Streaming**: Auto-detect remote logs and tail them live (with optional local save).
 - **1-Click IDE Remote-SSH (`v`)**: Automatically write/update managed `~/.ssh/config` host blocks for **VS Code**, **Cursor**, or **Windsurf** (including Windows-host SSH config sync when running inside WSL), clear `429` locks, and attach straight to `/content/...`.
 - **Web UI Tunnel Manager (`p`)**: Toggle local `ssh -L` port forwards for **TensorBoard (`6006`)**, **JupyterLab (`8888`)**, **Gradio (`7860`)**, **ComfyUI (`8188`)**, **MLflow (`5000`)**, or custom ports over a single `ssh -N` session.
