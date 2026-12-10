@@ -23,14 +23,6 @@ jobs:
             os: ubuntu-latest
             archive: tar.gz
             bin: colab-menu
-          - target: aarch64-apple-darwin
-            os: macos-14
-            archive: tar.gz
-            bin: colab-menu
-          - target: x86_64-apple-darwin
-            os: macos-14
-            archive: tar.gz
-            bin: colab-menu
           - target: x86_64-pc-windows-msvc
             os: windows-latest
             archive: zip

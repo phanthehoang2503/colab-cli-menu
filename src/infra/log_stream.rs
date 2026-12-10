@@ -283,7 +283,7 @@ mod tests {
             .unwrap();
         #[cfg(windows)]
         let child = Command::new("cmd")
-            .args(["/C", "echo first_line & ping -n 11 127.0.0.1 >nul"])
+            .args(["/C", "echo first_line& ping -n 11 127.0.0.1 >nul"])
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()

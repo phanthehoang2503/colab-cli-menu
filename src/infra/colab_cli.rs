@@ -211,15 +211,15 @@ fn find_in_path_with(
     for dir in std::env::split_paths(path_var) {
         if is_windows && !has_ext {
             for ext in &pathext_list {
-                let candidate = dir.join(format!("{binary}{ext}"));
-                if candidate.is_file() {
-                    return Some(candidate.to_string_lossy().into_owned());
-                }
                 let lower_ext = ext.to_ascii_lowercase();
+                let candidate_lower = dir.join(format!("{binary}{lower_ext}"));
+                if candidate_lower.is_file() {
+                    return Some(candidate_lower.to_string_lossy().into_owned());
+                }
                 if lower_ext != *ext {
-                    let candidate_lower = dir.join(format!("{binary}{lower_ext}"));
-                    if candidate_lower.is_file() {
-                        return Some(candidate_lower.to_string_lossy().into_owned());
+                    let candidate = dir.join(format!("{binary}{ext}"));
+                    if candidate.is_file() {
+                        return Some(candidate.to_string_lossy().into_owned());
                     }
                 }
             }
@@ -904,7 +904,12 @@ mod tests {
         let home_dir = tempfile::tempdir().unwrap();
         let uv_scripts = home_dir
             .path()
-            .join(".local/share/uv/tools/google-colab-cli/Scripts");
+            .join(".local")
+            .join("share")
+            .join("uv")
+            .join("tools")
+            .join("google-colab-cli")
+            .join("Scripts");
         fs::create_dir_all(&uv_scripts).unwrap();
         let uv_py = uv_scripts.join("python.exe");
         fs::write(&uv_py, "").unwrap();
@@ -914,7 +919,7 @@ mod tests {
         );
 
         // Dynamic ~/.local/bin/colab
-        let home_bin = home_dir.path().join(".local/bin");
+        let home_bin = home_dir.path().join(".local").join("bin");
         fs::create_dir_all(&home_bin).unwrap();
         let home_colab = home_bin.join("colab");
         fs::write(&home_colab, "").unwrap();

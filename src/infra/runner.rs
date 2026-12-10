@@ -297,8 +297,8 @@ mod tests {
             .expect("sh cat should run");
         #[cfg(windows)]
         let out = runner
-            .run_capture("cmd", &["/C", "findstr \".*\""], Some("hello colab\n"))
-            .expect("cmd findstr should run");
+            .run_capture("findstr", &["/R", "^"], Some("hello colab\n"))
+            .expect("findstr should run");
 
         assert!(out.success());
         assert_eq!(out.stdout.trim_end_matches(['\r', '\n']), "hello colab");
@@ -316,8 +316,8 @@ mod tests {
             .expect("sh cat should handle large stdin without deadlock");
         #[cfg(windows)]
         let out = runner
-            .run_capture("cmd", &["/C", "findstr \".*\""], Some(&payload))
-            .expect("cmd findstr should handle large stdin without deadlock");
+            .run_capture("findstr", &["/R", "^"], Some(&payload))
+            .expect("findstr should handle large stdin without deadlock");
 
         assert!(out.success());
         assert_eq!(out.stdout.lines().count(), 4096);

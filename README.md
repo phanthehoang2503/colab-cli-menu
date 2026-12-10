@@ -14,11 +14,11 @@
   - **Google Drive Mount** helper.
 - **Remote File Browser**: Browse `/content` (or any path), preview files, download, upload, and delete with confirmation.
 - **Live Log Streaming**: Auto-detect remote logs and tail them live (with optional local save).
-- **Cross-Platform Support**: Runs natively on **Linux**, **macOS**, **Windows**, and **WSL** with platform-appropriate path handling, OpenSSH settings, and `ControlMaster` behavior.
+- **Cross-Platform Support**: Runs natively on **Linux**, **Windows**, and **WSL** with platform-appropriate path handling, OpenSSH settings, and `ControlMaster` behavior.
 
 ## Cross-Platform & SSH Behavior
 
-- **Linux / macOS / WSL**:
+- **Linux / WSL**:
   - Uses OpenSSH `ControlMaster=auto` (`ControlPersist=60s`) with a per-session control socket in the temp directory to reuse tunnels and reduce `HTTP 429: Already-active SSH session` errors.
   - On WSL, Windows and UNC paths (e.g. `D:\project` or `\\server\share`) are automatically converted via `wslpath`.
 - **Native Windows (Win32-OpenSSH)**:
@@ -46,8 +46,6 @@
 Download the archive for your platform from [GitHub Releases](https://github.com/phanthehoang2503/colab-cli-menu/releases):
 
 - **Linux (x86_64)**: `colab-menu-x86_64-unknown-linux-gnu.tar.gz`
-- **macOS (Apple Silicon)**: `colab-menu-aarch64-apple-darwin.tar.gz`
-- **macOS (Intel)**: `colab-menu-x86_64-apple-darwin.tar.gz`
 - **Windows (x86_64)**: `colab-menu-x86_64-pc-windows-msvc.zip`
 
 Verify your download against `SHA256SUMS.txt` (e.g. `sha256sum -c SHA256SUMS.txt --ignore-missing`), extract the archive, and place `colab-menu` (or `colab-menu.exe`) on your `PATH`.
