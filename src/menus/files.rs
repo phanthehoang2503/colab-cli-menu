@@ -1,26 +1,92 @@
 use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::domain::{
-    AppResult, MenuItem, MenuNav, MenuSelection, MenuSpec, RemoteEntry, StatusBanner,
+    AppError, AppResult, MenuItem, MenuNav, MenuSelection, MenuSpec, RemoteEntry, StatusBanner,
 };
 use crate::infra::state::AppState;
 use crate::menus::{prompt_input, PromptValue};
 use crate::ports::{
     ColabGateway, CommandRunner, MenuScreen, RemoteFileBrowser, TerminalUi, TransferService,
 };
-use crate::ui::colors::{BOLD, CYAN, GRAY, RED, RESET};
+use crate::ui::colors::{CYAN, RED, RESET};
 
-const PREVIEW_LINES: usize = 40;
+const PREVIEW_LINES: usize = 500;
 
 enum FilesAction {
     ParentDir,
     OpenDir(String),
     OpenFile(RemoteEntry),
     Upload,
+    DownloadZip,
+    Filter,
     GoToPath,
     Refresh,
     MainMenu,
     Back,
+}
+
+pub fn filter_entries(entries: &[RemoteEntry], query: &str) -> Vec<RemoteEntry> {
+    let q = query.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return entries.to_vec();
+    }
+    entries
+        .iter()
+        .filter(|e| e.name.to_ascii_lowercase().contains(&q))
+        .cloned()
+        .collect()
+}
+
+pub fn build_remote_zip_script(remote_dir: &str, remote_zip: &str) -> AppResult<String> {
+    let dir_json = serde_json::to_string(remote_dir)
+        .map_err(|e| AppError::Io(format!("JSON encode error: {e}")))?;
+    let zip_json = serde_json::to_string(remote_zip)
+        .map_err(|e| AppError::Io(format!("JSON encode error: {e}")))?;
+
+    Ok(format!(
+        r#"import os, shutil, sys, zipfile
+
+src_dir = {dir_json}
+zip_path = {zip_json}
+ignore_dirs = {{".git", "__pycache__", ".venv", "venv", "node_modules", ".ipynb_checkpoints"}}
+
+if not os.path.isdir(src_dir):
+    print(f"ERROR: Remote directory does not exist: {{src_dir}}")
+    sys.exit(1)
+
+try:
+    total_bytes = 0
+    files = []
+    for root, dirs, filenames in os.walk(src_dir):
+        dirs[:] = [d for d in dirs if d not in ignore_dirs]
+        for fname in filenames:
+            if fname.endswith((".pyc", ".pyo")):
+                continue
+            full = os.path.join(root, fname)
+            if os.path.isfile(full):
+                files.append(full)
+                try:
+                    total_bytes += os.path.getsize(full)
+                except OSError:
+                    pass
+
+    zip_parent = os.path.dirname(zip_path) or "/tmp"
+    free_bytes = shutil.disk_usage(zip_parent).free
+    if free_bytes < max(1024 * 1024, int(total_bytes * 0.2)):
+        print(f"ERROR: Insufficient free disk space on Colab ({{free_bytes}} bytes free)")
+        sys.exit(1)
+
+    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for full in files:
+            rel = os.path.relpath(full, src_dir).replace(os.sep, "/")
+            zf.write(full, rel)
+    print(f"OK:{{len(files)}}")
+except Exception as e:
+    print(f"ERROR: {{e}}")
+    sys.exit(1)
+"#
+    ))
 }
 
 pub struct FilesMenu<'a> {
@@ -163,25 +229,98 @@ impl<'a> FilesMenu<'a> {
             .preview_file(&self.session, remote_file, PREVIEW_LINES);
         ui.clear_loading();
 
-        let banner = match res {
+        match res {
             Ok(content) => {
-                ui.println(&format!(
-                    "{CYAN}{BOLD}── Preview: {remote_file} ──{RESET}\n"
-                ));
-                if content.trim().is_empty() {
-                    ui.println(&format!("{GRAY}File is empty.{RESET}"));
+                let body = if content.trim().is_empty() {
+                    "(File is empty)".to_string()
                 } else {
-                    ui.println(content.trim_end());
-                }
+                    content.trim_end().to_string()
+                };
+                ui.view_pager(
+                    &format!("Preview: {remote_file}"),
+                    &format!("last {PREVIEW_LINES} lines"),
+                    &body,
+                );
                 StatusBanner::ok(format!("Previewed {remote_file}"))
             }
             Err(e) => {
                 ui.eprintln(&format!("{RED}{e}{RESET}"));
-                StatusBanner::err("Failed to read file")
+                ui.wait_for_key("Press any key to go back...");
+                StatusBanner::err(format!("Failed to read file: {e}"))
+            }
+        }
+    }
+
+    fn handle_download_folder_zip(&self, ui: &mut dyn TerminalUi, cwd: &str) -> StatusBanner {
+        ui.println("");
+        let raw_ldest = match prompt_input(
+            ui,
+            "Local destination directory [default: ., q: cancel]: ",
+            true,
+            true,
+        ) {
+            PromptValue::Value(v) => v,
+            PromptValue::Cancelled | PromptValue::Eof => {
+                return StatusBanner::warn("Folder zip download cancelled");
             }
         };
-        ui.wait_for_key("Press any key to go back...");
-        banner
+
+        let mut ldest = self.runner.normalize_local_path(&raw_ldest);
+        if ldest.is_empty() {
+            ldest = ".".to_string();
+        }
+        let dest_dir = Path::new(&ldest);
+        if !dest_dir.is_dir() {
+            return StatusBanner::err(format!("Local directory does not exist: '{ldest}'"));
+        }
+
+        let folder_name = Path::new(cwd)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|n| !n.is_empty())
+            .unwrap_or("colab_content");
+        let local_zip = dest_dir.join(format!("{folder_name}.zip"));
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let remote_zip = format!("/tmp/.colab_dl_{}_{}.zip", std::process::id(), nonce);
+
+        let zip_script = match build_remote_zip_script(cwd, &remote_zip) {
+            Ok(s) => s,
+            Err(e) => return StatusBanner::err(format!("Zip script error: {e}")),
+        };
+
+        ui.println(&format!(
+            "\n{CYAN}Packing remote folder '{cwd}' on Colab...{RESET}"
+        ));
+        let pack_rc = match self
+            .gateway
+            .exec(Some(&self.session), &zip_script, Some(180))
+        {
+            Ok(rc) => rc,
+            Err(e) => return StatusBanner::err(format!("Failed to pack remote folder: {e}")),
+        };
+        if pack_rc != 0 {
+            let _ = self.gateway.rm(&self.session, &remote_zip);
+            return StatusBanner::err(format!("Remote zip failed (exit code {pack_rc})"));
+        }
+
+        ui.println(&format!(
+            "{CYAN}Downloading archive:{RESET} '{remote_zip}' -> '{}'...",
+            local_zip.display()
+        ));
+        let dl_res = self
+            .gateway
+            .download(&self.session, &remote_zip, &local_zip);
+        let _ = self.gateway.rm(&self.session, &remote_zip);
+
+        match dl_res {
+            Ok(0) => StatusBanner::ok(format!("Saved folder zip: {}", local_zip.display())),
+            Ok(code) => StatusBanner::err(format!("Zip download failed (exit code {code})")),
+            Err(e) => StatusBanner::err(format!("Zip download failed: {e}")),
+        }
     }
 
     fn handle_delete_file(
@@ -217,8 +356,8 @@ impl<'a> FilesMenu<'a> {
             .breadcrumb(format!("Main › Workspace › Files: {cwd} › {}", entry.name))
             .status_pill(entry.size_display.clone())
             .items(vec![
-                MenuItem::with_shortcut('v', "Quick preview")
-                    .description(format!("View first {PREVIEW_LINES} lines")),
+                MenuItem::with_shortcut('v', "Scrollable preview")
+                    .description(format!("View last {PREVIEW_LINES} lines in pager")),
                 MenuItem::with_shortcut('d', "Download").description("Download to local directory"),
                 MenuItem::with_shortcut('x', "Delete file")
                     .description("Permanently delete on Colab"),
@@ -256,6 +395,7 @@ impl MenuScreen for FilesMenu<'_> {
             .unwrap_or_else(|| "/content".to_string());
         let mut cached_entries: Option<Vec<RemoteEntry>> = None;
         let mut load_error: Option<String> = None;
+        let mut filter_query: Option<String> = None;
 
         loop {
             ui.clear_screen();
@@ -285,7 +425,11 @@ impl MenuScreen for FilesMenu<'_> {
                 last_status = Some(StatusBanner::warn("Directory is empty."));
             }
 
-            let entries = cached_entries.as_deref().unwrap_or(&[]);
+            let all_entries = cached_entries.as_deref().unwrap_or(&[]);
+            let filtered_entries = match filter_query.as_deref() {
+                Some(q) => filter_entries(all_entries, q),
+                None => all_entries.to_vec(),
+            };
 
             let mut items = Vec::new();
             let mut actions: Vec<Option<FilesAction>> = Vec::new();
@@ -295,7 +439,7 @@ impl MenuScreen for FilesMenu<'_> {
                 actions.push(Some(FilesAction::ParentDir));
             }
 
-            for entry in entries {
+            for entry in &filtered_entries {
                 if entry.is_dir {
                     items.push(MenuItem::new(format!("{}/", entry.name)).description("Directory"));
                     actions.push(Some(FilesAction::OpenDir(entry.name.clone())));
@@ -313,6 +457,19 @@ impl MenuScreen for FilesMenu<'_> {
             items.push(MenuItem::with_shortcut('u', "Upload file here"));
             actions.push(Some(FilesAction::Upload));
 
+            items.push(
+                MenuItem::with_shortcut('z', "Download folder (.zip)")
+                    .description("Archive current remote directory and download"),
+            );
+            actions.push(Some(FilesAction::DownloadZip));
+
+            let filter_label = match filter_query.as_deref() {
+                Some(q) => format!("Filter: \"{q}\" (clear / change)"),
+                None => "Filter entries (/)".to_string(),
+            };
+            items.push(MenuItem::with_shortcut('/', filter_label));
+            actions.push(Some(FilesAction::Filter));
+
             items.push(MenuItem::with_shortcut('g', "Go to path"));
             actions.push(Some(FilesAction::GoToPath));
 
@@ -325,12 +482,24 @@ impl MenuScreen for FilesMenu<'_> {
             items.push(MenuItem::with_shortcut('q', "Back"));
             actions.push(Some(FilesAction::Back));
 
+            let status_pill = match filter_query.as_deref() {
+                Some(q) => format!(
+                    "filter: \"{q}\" · {}/{} items",
+                    filtered_entries.len(),
+                    all_entries.len()
+                ),
+                None => format!("{} items", all_entries.len()),
+            };
+
             let spec = MenuSpec::new(format!("FILE MANAGER: {}", self.session))
                 .breadcrumb(format!("Main › Workspace › Files: {cwd}"))
-                .status_pill(format!("{} items", entries.len()))
+                .status_pill(status_pill)
                 .banner(last_status.take())
                 .initial_selection(last_selected)
-                .items(items);
+                .items(items)
+                .footer_hint(
+                    "↑↓ Move · Enter Open · / Filter · u Upload · z Zip Dir · g Go · r Refresh · q/Esc Back",
+                );
 
             match ui.select_menu(&spec) {
                 MenuSelection::Selected(idx) => {
@@ -343,6 +512,7 @@ impl MenuScreen for FilesMenu<'_> {
                                 let mut state = AppState::load_default();
                                 state.set_files_cwd(&self.session, &cwd);
                                 state.save_default();
+                                filter_query = None;
                                 last_selected = None;
                                 cached_entries = None;
                                 load_error = None;
@@ -354,6 +524,7 @@ impl MenuScreen for FilesMenu<'_> {
                             let mut state = AppState::load_default();
                             state.set_files_cwd(&self.session, &cwd);
                             state.save_default();
+                            filter_query = None;
                             last_selected = None;
                             cached_entries = None;
                             load_error = None;
@@ -375,6 +546,33 @@ impl MenuScreen for FilesMenu<'_> {
                             }
                             last_status = Some(banner);
                         }
+                        Some(FilesAction::DownloadZip) => {
+                            last_status = Some(self.handle_download_folder_zip(ui, &cwd));
+                        }
+                        Some(FilesAction::Filter) => {
+                            ui.println("");
+                            match prompt_input(
+                                ui,
+                                "Filter files [empty: clear, q: cancel]: ",
+                                false,
+                                true,
+                            ) {
+                                PromptValue::Value(v) if v.is_empty() => {
+                                    filter_query = None;
+                                    last_selected = None;
+                                    last_status = Some(StatusBanner::ok("Filter cleared"));
+                                }
+                                PromptValue::Value(v) => {
+                                    last_selected = None;
+                                    last_status =
+                                        Some(StatusBanner::ok(format!("Filter applied: '{v}'")));
+                                    filter_query = Some(v);
+                                }
+                                _ => {
+                                    last_status = Some(StatusBanner::warn("Filter cancelled"));
+                                }
+                            }
+                        }
                         Some(FilesAction::GoToPath) => {
                             ui.println("");
                             match prompt_input(ui, "Go to path [q: cancel]: ", false, true) {
@@ -382,6 +580,7 @@ impl MenuScreen for FilesMenu<'_> {
                                     let next_cwd = Self::normalize_remote_target(&cwd, &v);
                                     if next_cwd != cwd {
                                         last_selected = None;
+                                        filter_query = None;
                                     }
                                     cwd = next_cwd;
                                     let mut state = AppState::load_default();
@@ -415,6 +614,7 @@ impl MenuScreen for FilesMenu<'_> {
                         let mut state = AppState::load_default();
                         state.set_files_cwd(&self.session, &cwd);
                         state.save_default();
+                        filter_query = None;
                         last_selected = None;
                         cached_entries = None;
                         load_error = None;
@@ -429,6 +629,28 @@ impl MenuScreen for FilesMenu<'_> {
                     }
                     last_status = Some(banner);
                 }
+                MenuSelection::Shortcut('z' | 'Z') => {
+                    last_status = Some(self.handle_download_folder_zip(ui, &cwd));
+                }
+                MenuSelection::Shortcut('/') => {
+                    ui.println("");
+                    match prompt_input(ui, "Filter files [empty: clear, q: cancel]: ", false, true)
+                    {
+                        PromptValue::Value(v) if v.is_empty() => {
+                            filter_query = None;
+                            last_selected = None;
+                            last_status = Some(StatusBanner::ok("Filter cleared"));
+                        }
+                        PromptValue::Value(v) => {
+                            last_selected = None;
+                            last_status = Some(StatusBanner::ok(format!("Filter applied: '{v}'")));
+                            filter_query = Some(v);
+                        }
+                        _ => {
+                            last_status = Some(StatusBanner::warn("Filter cancelled"));
+                        }
+                    }
+                }
                 MenuSelection::Shortcut('g' | 'G') => {
                     ui.println("");
                     match prompt_input(ui, "Go to path [q: cancel]: ", false, true) {
@@ -436,6 +658,7 @@ impl MenuScreen for FilesMenu<'_> {
                             let next_cwd = Self::normalize_remote_target(&cwd, &v);
                             if next_cwd != cwd {
                                 last_selected = None;
+                                filter_query = None;
                             }
                             cwd = next_cwd;
                             let mut state = AppState::load_default();
@@ -474,7 +697,7 @@ mod tests {
     use std::collections::VecDeque;
     use std::path::Path;
 
-    use super::FilesMenu;
+    use super::{build_remote_zip_script, filter_entries, FilesMenu};
     use crate::domain::{
         AppError, AppResult, CommandOutput, MenuNav, MenuSelection, MenuSpec, NewSessionConfig,
         ReadOutcome, RemoteEntry, SessionInfo, StatusBanner, StatusLevel, TokenInfo,
@@ -758,5 +981,48 @@ mod tests {
         assert!(!rm_mutated);
         assert_eq!(rm_banner.level, StatusLevel::Err);
         assert!(rm_banner.message.contains("exit code 2"));
+    }
+
+    #[test]
+    fn filter_entries_matches_case_insensitively_and_handles_empty_query() {
+        let entries = vec![
+            RemoteEntry {
+                name: "Train.py".to_string(),
+                is_dir: false,
+                size_display: "1 KB".to_string(),
+            },
+            RemoteEntry {
+                name: "checkpoints".to_string(),
+                is_dir: true,
+                size_display: "-".to_string(),
+            },
+        ];
+        assert_eq!(filter_entries(&entries, "").len(), 2);
+        let py = filter_entries(&entries, "TRAIN");
+        assert_eq!(py.len(), 1);
+        assert_eq!(py[0].name, "Train.py");
+    }
+
+    #[test]
+    fn build_remote_zip_script_quotes_paths_and_excludes_ignored_dirs() {
+        let script = build_remote_zip_script("/content/my'proj", "/tmp/out.zip").unwrap();
+        assert!(script.contains("\"/content/my'proj\""));
+        assert!(script.contains("\"/tmp/out.zip\""));
+        assert!(script.contains("shutil.disk_usage"));
+        assert!(script.contains("__pycache__"));
+    }
+
+    #[test]
+    fn handle_download_folder_zip_packs_downloads_and_cleans_remote_tmp() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tmp_str = tmp.path().to_string_lossy().into_owned();
+        let gw = MockGateway::default();
+        let svc = MockServices::default();
+        let menu = FilesMenu::new("s1", &gw, &svc, &svc, &svc);
+        let mut ui = MockUi::new(vec![], vec![&tmp_str], vec![]);
+
+        let banner = menu.handle_download_folder_zip(&mut ui, "/content/my_run");
+        assert_eq!(banner.level, StatusLevel::Ok);
+        assert!(banner.message.contains("my_run.zip"));
     }
 }

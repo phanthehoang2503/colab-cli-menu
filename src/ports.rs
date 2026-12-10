@@ -120,6 +120,11 @@ pub trait TerminalUi {
     fn select_menu(&mut self, spec: &MenuSpec) -> MenuSelection;
     fn confirm(&mut self, prompt: &str, default: bool) -> Option<bool>;
     fn wait_for_key(&mut self, hint: &str);
+    fn view_pager(&mut self, title: &str, subtitle: &str, content: &str) {
+        self.println(&format!("── {title} ({subtitle}) ──\n"));
+        self.println(content);
+        self.wait_for_key("Press any key to go back...");
+    }
 }
 
 pub trait MenuScreen {
