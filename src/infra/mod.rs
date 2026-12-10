@@ -1,3 +1,4 @@
+pub mod browser;
 pub mod colab_cli;
 pub mod log_stream;
 pub mod remote_fs;

@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use crate::domain::{
     AppResult, MenuItem, MenuNav, MenuSelection, MenuSpec, SessionInfo, StatusBanner,
 };
+use crate::infra::browser;
 use crate::menus::files::FilesMenu;
 use crate::menus::{prompt_input, PromptValue};
 use crate::ports::{
@@ -477,6 +478,64 @@ impl<'a> WorkspaceMenu<'a> {
             _ => (false, StatusBanner::warn("Session stop cancelled")),
         }
     }
+
+    fn handle_open_url(&self, ui: &mut dyn TerminalUi) -> StatusBanner {
+        ui.println("");
+        ui.show_loading("Fetching session URL...");
+        let res = self.gateway.url(&self.session.name);
+        ui.clear_loading();
+
+        let banner = match res {
+            Ok(out) => {
+                let text = out.combined_output();
+                if !text.is_empty() {
+                    ui.println(&text);
+                }
+                if !out.success() {
+                    StatusBanner::err(if text.trim().is_empty() {
+                        format!("Failed to get URL (exit code {})", out.status_code)
+                    } else {
+                        format!("Failed to get URL: {}", text.trim())
+                    })
+                } else if let Some(url) = browser::extract_first_url(&text) {
+                    let copied = browser::copy_to_clipboard(self.runner, &url).is_ok();
+                    match browser::open_url(self.runner, &url) {
+                        Ok(()) => {
+                            let suffix = if copied {
+                                " and copied to clipboard"
+                            } else {
+                                ""
+                            };
+                            ui.println(&format!("{GREEN}✓ Opened in browser{suffix}.{RESET}"));
+                            StatusBanner::ok(format!("Opened session URL in browser{suffix}"))
+                        }
+                        Err(err) => {
+                            ui.println(&format!(
+                                "{YELLOW}Could not open browser automatically: {err}{RESET}"
+                            ));
+                            if copied {
+                                ui.println(&format!(
+                                    "{GREEN}✓ URL copied to clipboard. Open manually: {url}{RESET}"
+                                ));
+                                StatusBanner::warn("URL copied to clipboard (open manually)")
+                            } else {
+                                StatusBanner::warn("Browser launch failed — see URL above")
+                            }
+                        }
+                    }
+                } else {
+                    StatusBanner::warn("No URL found in output")
+                }
+            }
+            Err(e) => {
+                ui.eprintln(&format!("{RED}{e}{RESET}"));
+                StatusBanner::err(format!("Failed to get URL: {e}"))
+            }
+        };
+
+        ui.wait_for_key("Press any key to go back...");
+        banner
+    }
 }
 
 impl MenuScreen for WorkspaceMenu<'_> {
@@ -629,30 +688,7 @@ impl MenuScreen for WorkspaceMenu<'_> {
                     let _ = self.gateway.repl(&self.session.name);
                     last_status = Some(StatusBanner::ok("Exited Python REPL"));
                 }
-                WorkspaceAction::OpenUrl => {
-                    ui.println("");
-                    ui.show_loading("Fetching session URL...");
-                    let res = self.gateway.url(&self.session.name);
-                    ui.clear_loading();
-                    last_status = Some(match res {
-                        Ok(out) => {
-                            let text = out.combined_output();
-                            if !text.is_empty() {
-                                ui.println(&text);
-                            }
-                            if out.success() {
-                                StatusBanner::ok("Browser URL fetched")
-                            } else {
-                                StatusBanner::err("Failed to get URL")
-                            }
-                        }
-                        Err(e) => {
-                            ui.eprintln(&format!("{RED}{e}{RESET}"));
-                            StatusBanner::err("Failed to get URL")
-                        }
-                    });
-                    ui.wait_for_key("Press any key to go back...");
-                }
+                WorkspaceAction::OpenUrl => last_status = Some(self.handle_open_url(ui)),
                 WorkspaceAction::Exec => last_status = Some(self.handle_exec(ui)),
                 WorkspaceAction::RestartKernel => {
                     last_status = Some(self.handle_restart_kernel(ui));
@@ -717,6 +753,7 @@ mod tests {
         exec_res: AppResult<i32>,
         restart_res: AppResult<i32>,
         stop_res: AppResult<i32>,
+        url_res: AppResult<CommandOutput>,
     }
 
     impl Default for MockGateway {
@@ -725,6 +762,11 @@ mod tests {
                 exec_res: Ok(0),
                 restart_res: Ok(0),
                 stop_res: Ok(0),
+                url_res: Ok(CommandOutput {
+                    status_code: 0,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                }),
             }
         }
     }
@@ -762,11 +804,7 @@ mod tests {
             })
         }
         fn url(&self, _s: &str) -> AppResult<CommandOutput> {
-            Ok(CommandOutput {
-                status_code: 0,
-                stdout: String::new(),
-                stderr: String::new(),
-            })
+            self.url_res.clone()
         }
         fn exec(&self, _s: Option<&str>, _c: &str, _t: Option<u64>) -> AppResult<i32> {
             self.exec_res.clone()
@@ -805,9 +843,12 @@ mod tests {
         }
     }
 
+    type RecordedCall = (String, Vec<String>, Option<String>);
+
     struct MockServices {
         list_logs_res: AppResult<Vec<String>>,
         last_stream_log: Mutex<Option<String>>,
+        capture_calls: Mutex<Vec<RecordedCall>>,
     }
 
     impl Default for MockServices {
@@ -815,6 +856,7 @@ mod tests {
             Self {
                 list_logs_res: Ok(Vec::new()),
                 last_stream_log: Mutex::new(None),
+                capture_calls: Mutex::new(Vec::new()),
             }
         }
     }
@@ -884,7 +926,12 @@ mod tests {
         }
     }
     impl CommandRunner for MockServices {
-        fn run_capture(&self, _p: &str, _a: &[&str], _s: Option<&str>) -> AppResult<CommandOutput> {
+        fn run_capture(&self, p: &str, a: &[&str], s: Option<&str>) -> AppResult<CommandOutput> {
+            self.capture_calls.lock().unwrap().push((
+                p.to_string(),
+                a.iter().map(|arg| (*arg).to_string()).collect(),
+                s.map(ToString::to_string),
+            ));
             Ok(CommandOutput {
                 status_code: 0,
                 stdout: String::new(),
@@ -1017,6 +1064,7 @@ mod tests {
             exec_res: Ok(42),
             restart_res: Err(AppError::Gateway("kernel unreachable".to_string())),
             stop_res: Err(AppError::Gateway("api 503".to_string())),
+            ..Default::default()
         };
         let svc = MockServices::default();
         let mut ws = WorkspaceMenu::new(test_session(), &gw, &svc, &svc, &svc, &svc, &svc);
@@ -1042,5 +1090,34 @@ mod tests {
         let (stopped_ok, _) = ws_ok.handle_stop(&mut ui_ok);
         assert!(stopped_ok);
         assert!(ws_ok.session_was_stopped());
+    }
+
+    #[test]
+    fn handle_open_url_opens_browser_and_copies_when_url_present() {
+        let gw = MockGateway {
+            url_res: Ok(CommandOutput {
+                status_code: 0,
+                stdout: "https://colab.research.google.com/drive/xyz123\n".to_string(),
+                stderr: String::new(),
+            }),
+            ..Default::default()
+        };
+        let svc = MockServices::default();
+        let ws = WorkspaceMenu::new(test_session(), &gw, &svc, &svc, &svc, &svc, &svc);
+        let mut ui = MockUi::new(vec![], vec![]);
+
+        let banner = ws.handle_open_url(&mut ui);
+        assert_eq!(banner.level, StatusLevel::Ok);
+
+        let calls = svc.capture_calls.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(
+            calls[0].2.as_deref(),
+            Some("https://colab.research.google.com/drive/xyz123")
+        );
+        assert!(calls[1]
+            .1
+            .iter()
+            .any(|arg| arg == "https://colab.research.google.com/drive/xyz123"));
     }
 }
