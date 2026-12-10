@@ -6,6 +6,7 @@ use crate::domain::{
 use crate::infra::browser;
 use crate::infra::ide::{self, IdeKind};
 use crate::infra::state::AppState;
+use crate::infra::telemetry;
 use crate::infra::tunnel::TunnelManager;
 use crate::menus::files::FilesMenu;
 use crate::menus::tunnels::TunnelsMenu;
@@ -28,6 +29,7 @@ enum WorkspaceAction {
     OpenUrl,
     OpenIde,
     Tunnels,
+    GpuSnapshot,
     Exec,
     RestartKernel,
     Status,
@@ -764,6 +766,34 @@ impl<'a> WorkspaceMenu<'a> {
             }
         }
     }
+
+    fn handle_gpu_snapshot(&self, ui: &mut dyn TerminalUi) -> StatusBanner {
+        ui.clear_screen();
+        ui.draw_box_header(&format!("RUNTIME SNAPSHOT: {}", self.session.name));
+        ui.println("");
+        ui.show_loading("Collecting GPU / RAM / Disk snapshot...");
+        let res = telemetry::fetch_runtime_snapshot(
+            self.runner,
+            self.gateway.colab_bin(),
+            &self.session.name,
+        );
+        ui.clear_loading();
+
+        let banner = match res {
+            Ok(snapshot) => {
+                ui.println(&telemetry::format_runtime_snapshot(&snapshot));
+                StatusBanner::ok("Runtime snapshot updated")
+            }
+            Err(e) => {
+                ui.eprintln(&format!("{RED}{e}{RESET}"));
+                StatusBanner::err(format!("Snapshot failed: {e}"))
+            }
+        };
+
+        ui.println("");
+        ui.wait_for_key("Press any key to go back...");
+        banner
+    }
 }
 
 impl MenuScreen for WorkspaceMenu<'_> {
@@ -851,6 +881,10 @@ impl MenuScreen for WorkspaceMenu<'_> {
             push_item(
                 MenuItem::with_shortcut('p', tunnels_label),
                 Some(WorkspaceAction::Tunnels),
+            );
+            push_item(
+                MenuItem::with_shortcut('g', "GPU / RAM / Disk"),
+                Some(WorkspaceAction::GpuSnapshot),
             );
 
             push_item(MenuItem::separator(), None);
@@ -953,6 +987,7 @@ impl MenuScreen for WorkspaceMenu<'_> {
                         return Ok(MenuNav::Exit);
                     }
                 }
+                WorkspaceAction::GpuSnapshot => last_status = Some(self.handle_gpu_snapshot(ui)),
                 WorkspaceAction::Exec => last_status = Some(self.handle_exec(ui)),
                 WorkspaceAction::RestartKernel => {
                     last_status = Some(self.handle_restart_kernel(ui));
@@ -1442,5 +1477,46 @@ mod tests {
             ide_call.1,
             vec!["--remote", "ssh-remote+colab-s1", "/content"]
         );
+    }
+
+    #[test]
+    fn handle_gpu_snapshot_renders_formatted_gpu_and_ram_info() {
+        struct SnapshotRunner;
+        impl CommandRunner for SnapshotRunner {
+            fn run_capture(
+                &self,
+                _p: &str,
+                _a: &[&str],
+                _s: Option<&str>,
+            ) -> AppResult<CommandOutput> {
+                Ok(CommandOutput {
+                    status_code: 0,
+                    stdout: "COLAB_MENU_SNAPSHOT:{\"gpus\":[{\"name\":\"NVIDIA L4\",\"util_pct\":80,\"mem_used_mb\":12000,\"mem_total_mb\":24000,\"temp_c\":71}],\"ram_used_mb\":8192,\"ram_total_mb\":53248,\"disk_used_gb\":20.0,\"disk_total_gb\":120.0,\"disk_free_gb\":100.0,\"python_procs\":[]}\n".to_string(),
+                    stderr: String::new(),
+                })
+            }
+            fn run_interactive(&self, _p: &str, _a: &[&str]) -> AppResult<i32> {
+                Ok(0)
+            }
+            fn run_streaming(&self, _p: &str, _a: &[&str], _s: Option<&str>) -> AppResult<i32> {
+                Ok(0)
+            }
+            fn normalize_local_path(&self, raw: &str) -> String {
+                raw.to_string()
+            }
+        }
+
+        let gw = MockGateway::default();
+        let svc = MockServices::default();
+        let runner = SnapshotRunner;
+        let ws = WorkspaceMenu::new(test_session(), &gw, &svc, &svc, &svc, &svc, &runner);
+        let mut ui = MockUi::new(vec![], vec![]);
+
+        let banner = ws.handle_gpu_snapshot(&mut ui);
+        assert_eq!(banner.level, StatusLevel::Ok);
+        let printed = ui.printed.borrow().join("\n");
+        assert!(printed.contains("NVIDIA L4"));
+        assert!(printed.contains("12000 / 24000 MB"));
+        assert!(printed.contains("100.0 GB free on /content"));
     }
 }
