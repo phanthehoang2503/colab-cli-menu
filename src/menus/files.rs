@@ -3,6 +3,7 @@ use std::path::Path;
 use crate::domain::{
     AppResult, MenuItem, MenuNav, MenuSelection, MenuSpec, RemoteEntry, StatusBanner,
 };
+use crate::infra::state::AppState;
 use crate::menus::{prompt_input, PromptValue};
 use crate::ports::{
     ColabGateway, CommandRunner, MenuScreen, RemoteFileBrowser, TerminalUi, TransferService,
@@ -248,7 +249,11 @@ impl MenuScreen for FilesMenu<'_> {
     fn run(&mut self, ui: &mut dyn TerminalUi) -> AppResult<MenuNav> {
         let mut last_status: Option<StatusBanner> = None;
         let mut last_selected: Option<usize> = None;
-        let mut cwd = "/content".to_string();
+        let mut cwd = AppState::load_default()
+            .get_files_cwd(&self.session)
+            .map(ToString::to_string)
+            .filter(|p| !p.trim().is_empty())
+            .unwrap_or_else(|| "/content".to_string());
         let mut cached_entries: Option<Vec<RemoteEntry>> = None;
         let mut load_error: Option<String> = None;
 
@@ -335,6 +340,9 @@ impl MenuScreen for FilesMenu<'_> {
                             let parent = Self::parent_remote_path(&cwd);
                             if parent != cwd {
                                 cwd = parent;
+                                let mut state = AppState::load_default();
+                                state.set_files_cwd(&self.session, &cwd);
+                                state.save_default();
                                 last_selected = None;
                                 cached_entries = None;
                                 load_error = None;
@@ -343,6 +351,9 @@ impl MenuScreen for FilesMenu<'_> {
                         }
                         Some(FilesAction::OpenDir(name)) => {
                             cwd = Self::join_remote_path(&cwd, name);
+                            let mut state = AppState::load_default();
+                            state.set_files_cwd(&self.session, &cwd);
+                            state.save_default();
                             last_selected = None;
                             cached_entries = None;
                             load_error = None;
@@ -373,6 +384,9 @@ impl MenuScreen for FilesMenu<'_> {
                                         last_selected = None;
                                     }
                                     cwd = next_cwd;
+                                    let mut state = AppState::load_default();
+                                    state.set_files_cwd(&self.session, &cwd);
+                                    state.save_default();
                                     cached_entries = None;
                                     load_error = None;
                                     last_status = None;
@@ -398,6 +412,9 @@ impl MenuScreen for FilesMenu<'_> {
                         last_status = Some(StatusBanner::warn("Already at root directory /"));
                     } else {
                         cwd = parent;
+                        let mut state = AppState::load_default();
+                        state.set_files_cwd(&self.session, &cwd);
+                        state.save_default();
                         last_selected = None;
                         cached_entries = None;
                         load_error = None;
@@ -421,6 +438,9 @@ impl MenuScreen for FilesMenu<'_> {
                                 last_selected = None;
                             }
                             cwd = next_cwd;
+                            let mut state = AppState::load_default();
+                            state.set_files_cwd(&self.session, &cwd);
+                            state.save_default();
                             cached_entries = None;
                             load_error = None;
                             last_status = None;

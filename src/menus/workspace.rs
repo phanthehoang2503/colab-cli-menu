@@ -5,6 +5,7 @@ use crate::domain::{
 };
 use crate::infra::browser;
 use crate::infra::ide::{self, IdeKind};
+use crate::infra::state::AppState;
 use crate::infra::tunnel::TunnelManager;
 use crate::menus::files::FilesMenu;
 use crate::menus::tunnels::TunnelsMenu;
@@ -72,6 +73,10 @@ impl<'a> WorkspaceMenu<'a> {
         runner: &'a dyn CommandRunner,
     ) -> Self {
         let tunnel_manager = TunnelManager::new(session.name.clone(), gateway.colab_bin());
+        let last_sync_paths = AppState::load_default()
+            .get_sync_paths(&session.name)
+            .filter(|pair| Path::new(&pair.local_dir).is_dir())
+            .map(|pair| (PathBuf::from(&pair.local_dir), pair.remote_dir.clone()));
         Self {
             session,
             gateway,
@@ -80,7 +85,7 @@ impl<'a> WorkspaceMenu<'a> {
             log_stream,
             remote_fs,
             runner,
-            last_sync_paths: None,
+            last_sync_paths,
             stopped: false,
             tunnel_manager,
         }
@@ -161,6 +166,13 @@ impl<'a> WorkspaceMenu<'a> {
         };
 
         self.last_sync_paths = Some((abs_src.clone(), rdest.clone()));
+        let mut state = AppState::load_default();
+        state.set_sync_paths(
+            &self.session.name,
+            abs_src.to_string_lossy().into_owned(),
+            rdest.clone(),
+        );
+        state.save_default();
         Ok((abs_src, rdest))
     }
 
@@ -299,14 +311,19 @@ impl<'a> WorkspaceMenu<'a> {
     }
 
     fn pick_remote_log(&self, ui: &mut dyn TerminalUi, detected: &[String]) -> Option<String> {
+        let saved_log = AppState::load_default()
+            .get_last_log(&self.session.name)
+            .map(ToString::to_string);
+        let fallback_log = saved_log.as_deref().unwrap_or("/content/train.log");
+
         if detected.is_empty() {
             return match prompt_input(
                 ui,
-                "Log file path on Colab [default: /content/train.log, q: cancel]: ",
+                &format!("Log file path on Colab [default: {fallback_log}, q: cancel]: "),
                 false,
                 true,
             ) {
-                PromptValue::Value(v) if v.is_empty() => Some("/content/train.log".to_string()),
+                PromptValue::Value(v) if v.is_empty() => Some(fallback_log.to_string()),
                 PromptValue::Value(v) => Some(v),
                 PromptValue::Cancelled | PromptValue::Eof => None,
             };
@@ -349,7 +366,7 @@ impl<'a> WorkspaceMenu<'a> {
             MenuSelection::Selected(idx) => match actions.get(idx).and_then(|a| a.as_ref()) {
                 Some(LogPickAction::Detected(i)) => Some(detected[*i].clone()),
                 Some(LogPickAction::Manual) => {
-                    let default_log = detected[0].as_str();
+                    let default_log = saved_log.as_deref().unwrap_or(detected[0].as_str());
                     match prompt_input(
                         ui,
                         &format!("Log file path on Colab [default: {default_log}, q: cancel]: "),
@@ -364,7 +381,7 @@ impl<'a> WorkspaceMenu<'a> {
                 Some(LogPickAction::Cancel) | None => None,
             },
             MenuSelection::Shortcut('p' | 'P') => {
-                let default_log = detected[0].as_str();
+                let default_log = saved_log.as_deref().unwrap_or(detected[0].as_str());
                 match prompt_input(
                     ui,
                     &format!("Log file path on Colab [default: {default_log}, q: cancel]: "),
@@ -397,6 +414,10 @@ impl<'a> WorkspaceMenu<'a> {
             Some(path) => path,
             None => return StatusBanner::warn("Log stream cancelled"),
         };
+
+        let mut state = AppState::load_default();
+        state.set_last_log(&self.session.name, &remote_log);
+        state.save_default();
 
         let raw_local = match prompt_input(
             ui,
